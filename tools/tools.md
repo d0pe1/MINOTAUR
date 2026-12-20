@@ -9,3 +9,4 @@
 | make_presets.cpp | reusable | Generates the factory presets `presets/MINOTAUR/*.vcvm` from code (knobs, settings, composed sequences, locks), written with the module's own JSON writer; rerun after changing a preset | 2026-12-20 |
 | render_preset.cpp | reusable | Renders one `.vcvm` headless exactly as the module plays it (shared knob mapping `src/param_map.hpp`, locks included) → level, trigger counts, optional float WAV | 2026-12-20 |
 | preset_render.hpp | reusable | The loader/renderer behind render_preset and `tests/test_presets.cpp` | 2026-12-20 |
+| midi_clock.cpp | reusable | Windows: makes its own virtual MIDI port "MINOTAUR test" (teVirtualMIDI; loopMIDI's ports untouched) and plays Start, 24 ppqn clock at a tempo, a note-on, Stop: end-to-end test of the MIDI input in Rack | 2026-12-20 |

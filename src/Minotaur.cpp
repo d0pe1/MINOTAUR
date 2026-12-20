@@ -270,6 +270,8 @@ struct Minotaur : Module {
 	}
 	// ---- wavetables: every bank loaded this session stays alive (a few MB at most), so the
 	// audio thread's raw pointer can never dangle when another file is picked.
+	midi::InputQueue midiIn; // MIDI clock, transport and root notes (right-click: MIDI input)
+
 	std::vector<std::shared_ptr<const WavetableBank>> wtKeep;
 	std::atomic<const WavetableBank*> wtCur[2];
 	std::string wtError[2];
@@ -314,6 +316,7 @@ struct Minotaur : Module {
 		q.randomizePattern(random::u64());
 		menu = MenuSettings();
 		for (int i = 0; i < 2; i++) setWavetable(i, "");
+		midiIn.reset();
 		menu.unitSeed = uint32_t(random::u32() & 0x7fffffff);
 		lastLen[0] = lastLen[1] = 8;
 	}
@@ -341,11 +344,20 @@ struct Minotaur : Module {
 		if (recallBtn.process(params[RECALL_PARAM].getValue() > 0.f)) q.bufferRecall();
 		const bool chainWanted = params[CHAIN_PARAM].getValue() > 0.5f;
 		if (chainWanted != isChained(q.s.mode)) q.setChain(chainWanted);
+		// RUN: a patched RUN jack holds the state (it overrides everything, as on the hardware).
+		// The button acts when pressed; MIDI Start / Stop / Continue (in the engine) can change
+		// the state in between, and the button then follows it. (Writing the button into the
+		// state every sample undid MIDI Start on the next sample: found testing MIDI in Rack.)
+		const bool runButton = params[RUN_PARAM].getValue() > 0.5f;
 		if (inputs[RUN_INPUT].isConnected()) {
 			runIn.process(inputs[RUN_INPUT].getVoltage());
 			q.setRunning(runIn.high);
-		} else {
-			q.setRunning(params[RUN_PARAM].getValue() > 0.5f);
+		} else if (runButton != lastRunButton) {
+			q.setRunning(runButton);
+			lastRunButton = runButton;
+		} else if (q.s.running != runButton) {
+			params[RUN_PARAM].setValue(q.s.running ? 1.f : 0.f);
+			lastRunButton = q.s.running;
 		}
 
 		// Knobs that are also sequencer state: a turned knob wins; a change from the
@@ -397,6 +409,22 @@ struct Minotaur : Module {
 
 		// Jacks.
 		InstrumentIn in;
+		// MIDI in (manual p. 47): clock, start / continue / stop, song position 0, and note-on as
+		// the quantizer root. The engine applies the Labyrinth's precedence (CLOCK jack > MIDI > TEMPO).
+		midi::Message msg;
+		while (midiIn.tryPop(&msg, args.frame)) {
+			switch (msg.bytes[0]) {
+				case 0xF8: in.seq.midiClock = true; break;
+				case 0xFA: in.seq.midiStart = true; break;
+				case 0xFB: in.seq.midiContinue = true; break;
+				case 0xFC: in.seq.midiStop = true; break;
+				case 0xF2:
+					if (msg.getSize() >= 3 && msg.bytes[1] == 0 && msg.bytes[2] == 0) in.seq.midiSongPosZero = true;
+					break;
+				default:
+					if (msg.getStatus() == 0x9 && msg.getValue() > 0) in.seq.midiNote = msg.getNote();
+			}
+		}
 		for (int h = 0; h < 2; h++) {
 			in.seq.clockPatched[h] = inputs[CLOCK1_INPUT + h].isConnected();
 			in.seq.clock[h] = inputs[CLOCK1_INPUT + h].getVoltage();
@@ -495,7 +523,11 @@ struct Minotaur : Module {
 		disp = d;
 	}
 
-	json_t* dataToJson() override { return patchToJson(inst.engine.seq.s, menu, extraJson); }
+	json_t* dataToJson() override {
+		json_t* root = patchToJson(inst.engine.seq.s, menu, extraJson);
+		json_object_set_new(root, "midi", midiIn.toJson());
+		return root;
+	}
 
 	void dataFromJson(json_t* root) override {
 		SeqState s = inst.engine.seq.s;
@@ -504,6 +536,14 @@ struct Minotaur : Module {
 		json_t* extra = patchFromJson(root, s, m, &loadWarning);
 		if (extraJson) json_decref(extraJson);
 		extraJson = extra;
+		if (json_t* mj = json_object_get(root, "midi")) midiIn.fromJson(mj);
+		if (extraJson) { // "midi" is ours, not an unknown key to carry along
+			json_object_del(extraJson, "midi");
+			if (json_object_size(extraJson) == 0) {
+				json_decref(extraJson);
+				extraJson = nullptr;
+			}
+		}
 		inst.engine.seq.s = s;
 		menu = m;
 		for (int h = 0; h < 2; h++) {
@@ -550,6 +590,7 @@ private:
 	dsp::BooleanTrigger flipBtn[2], shiftBtn[2], resetBtn, advanceBtn, saveBtn, recallBtn, trigBtn;
 	Schmitt runIn;
 	int lastLen[2] = {8, 8}, lastWofs[2] = {0, 0}, lastScale = kScaleMajor;
+	bool lastRunButton = false;
 	int dispCount = 0, trigFlash[2] = {0, 0};
 
 	// ---- parameter locks (spec §9): sound knobs only, REPLACE, held until the owning head's
@@ -1191,6 +1232,7 @@ struct MinotaurWidget : ModuleWidget {
 		menu->addChild(createMenuItem("Rotate SEQ2 back / snap SEQ2 to SEQ1 (chained)", "", [=]() { m->push(Cmd{Op::RotateReset, 1}); }));
 		menu->addChild(createMenuItem("Clear both sequences", "", [=]() { m->push(Cmd{Op::Clear}); }));
 		menu->addChild(createMenuItem("New random future (reseed)", "", [=]() { m->push(Cmd{Op::Reseed, 0, 0, random::u64()}); }));
+		menu->addChild(createSubmenuItem("MIDI input", "clock, transport, root notes", [=](Menu* sm) { appendMidiMenu(sm, &m->midiIn); }));
 
 		// Workstation (MINOTAUR additions). Every edit here is undoable with Ctrl+Z.
 		menu->addChild(new MenuSeparator);

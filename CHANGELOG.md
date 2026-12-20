@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **MIDI input** (right-click): clock, Start / Continue / Stop, song position 0, note-on
+  as the quantizer root, with the Labyrinth's precedence (CLOCK jack > MIDI > TEMPO).
+- Fix: the RUN button was written into the run state every sample, so MIDI Start was
+  undone at once. The button now acts when pressed and follows MIDI transport.
+
 ## 2.1.0 (2026-12-20)
 
 Four new source engines, chosen per slot in the right-click Source menus (old patches keep
