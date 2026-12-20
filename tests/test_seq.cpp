@@ -618,7 +618,41 @@ static void testGolden() {
 	check(s < 2.0, "2M CORRUPTing ticks in under 2 s (spec §17.2: >100k ticks in seconds)", s, 2.0);
 }
 
+// A new module starts with a pattern (MINOTAUR addition): it plays without any setup, the
+// pattern is a function of its seed, and the CORRUPT future is not touched by it.
+static void testStartPattern() {
+	std::printf("\n-- start pattern --\n");
+	Sequencer a(7), b(7);
+	a.randomizePattern(99);
+	b.randomizePattern(99);
+	int gates = 0;
+	bool same = true, cvSet = true;
+	for (int k = 0; k < 2; k++)
+		for (int i = 0; i < kBankSteps; i++) {
+			const Step &x = a.s.banks[k].steps[i], &y = b.s.banks[k].steps[i];
+			gates += x.gate;
+			same &= x.gate == y.gate && x.cv == y.cv;
+			cvSet &= x.cv != 0.f;
+		}
+	check(same, "the start pattern is a function of its seed");
+	check(gates >= 8 && gates <= 24, "about half the 32 steps start on", double(gates), 16.0);
+	check(cvSet, "every step has a voltage, so a later flip ON plays one");
+	Sequencer c(7);
+	check(c.s.cvRng[0].state == a.s.cvRng[0].state && c.s.gateRng[1].state == a.s.gateRng[1].state,
+	      "the CORRUPT streams are untouched");
+	a.setRunning(true);
+	int trig = 0;
+	for (int i = 0; i < 64; i++) trig += a.tick(0, 0.f).trigger;
+	check(trig > 0, "with CORRUPT at 0 the start pattern triggers", double(trig), 1.0);
+	Sequencer d(7);
+	d.randomizePattern(100);
+	bool differs = false;
+	for (int i = 0; i < kBankSteps; i++) differs |= d.s.banks[0].steps[i].gate != a.s.banks[0].steps[i].gate;
+	check(differs, "another seed gives another pattern");
+}
+
 int main() {
+	testStartPattern();
 	testSequencer();
 	testMutation();
 	testQuantizer();

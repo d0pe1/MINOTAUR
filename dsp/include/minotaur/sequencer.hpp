@@ -329,6 +329,21 @@ public:
 			s.heads[h].writeOffset = uint8_t(s.heads[h].writeOffset % activeLen(h));
 		}
 	}
+	// A starting pattern, so a new module plays at once: each step gets a gate with probability
+	// `density` and a fresh voltage (on or off, so a later flip ON has one). Uses its own stream;
+	// the CORRUPT streams (the future) are untouched. A MINOTAUR addition: the hardware keeps
+	// whatever it last had.
+	void randomizePattern(uint64_t seed, float density = 0.5f) {
+		Pcg32 g, v;
+		g.seedStream(seed, "pattern_gate");
+		v.seedStream(seed, "pattern_cv");
+		for (auto& b : s.banks)
+			for (auto& st : b.steps) {
+				st.gate = g.uniform() < density;
+				st.cv = v.voltage();
+			}
+	}
+
 	// BUFFER + RESET held: bits, quantizer and write offsets cleared (p. 37). Stored voltages go
 	// to 0 V as well; the quantizer goes to Unquantized [EXT DEFAULT].
 	void clear() {

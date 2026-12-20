@@ -75,7 +75,10 @@ Tools: [tools/tools.md](tools/tools.md).
 
 - **Grid**: two rows of 16 steps. Red = gate on, the amber bar = the stored voltage, green
   frame = SEQ1's play head, cyan = SEQ2's, triangles = write heads. Click a step to toggle
-  it (a new voltage is drawn when it turns on).
+  it (a new voltage is drawn when it turns on). A new module starts with a random pattern
+  (about half the steps on), so it plays as soon as RUN is on; Rack's *Randomize* rolls a
+  new pattern and a new future. CORRUPT below noon only renews the voltages of steps that
+  are on; above noon it also turns steps on and off.
 - **Per sequencer**: CORRUPT, CV RANGE, LENGTH (1–16), WRITE (write-head offset), FLIP and
   SHIFT buttons. **CHAIN** joins both memories into one (32 steps; 16 in Classic).
 - **Transport**: TEMPO, RUN, RESET, ADVANCE, SAVE / RECALL (the buffer), TRIG.

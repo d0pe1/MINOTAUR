@@ -168,6 +168,7 @@ struct Minotaur : Module {
 		configBypass(EXT1_INPUT, MAIN_OUTPUT);
 		menu.unitSeed = uint32_t(random::u32() & 0x7fffffff);
 		lastLen[0] = lastLen[1] = 8;
+		inst.engine.seq.randomizePattern(random::u64()); // a new module plays at once
 	}
 	~Minotaur() override {
 		if (extraJson) json_decref(extraJson);
@@ -188,9 +189,18 @@ struct Minotaur : Module {
 		Sequencer& q = inst.engine.seq;
 		q = Sequencer(random::u64());
 		q.setMode(SeqMode::Minotaur16);
+		q.randomizePattern(random::u64());
 		menu = MenuSettings();
 		menu.unitSeed = uint32_t(random::u32() & 0x7fffffff);
 		lastLen[0] = lastLen[1] = 8;
+	}
+
+	// Rack's Randomize: the knobs (Rack's part), then a new pattern and a new future.
+	void onRandomize(const RandomizeEvent& e) override {
+		Module::onRandomize(e);
+		Sequencer& q = inst.engine.seq;
+		q.reseed(random::u64());
+		q.randomizePattern(random::u64());
 	}
 
 	void process(const ProcessArgs& args) override {
