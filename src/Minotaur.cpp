@@ -1208,9 +1208,11 @@ struct MinotaurWidget : ModuleWidget {
 		menu->addChild(new MenuSeparator);
 		// Index = SourceKind value (saved as such): keep the order.
 		static const std::vector<std::string> kSrc1 = {"Off (nothing computed)", "Internal oscillator (sine)", "External (EXT jack)",
-		                                               "VA oscillator (wave below)", "FM, 4 operators (below)"};
+		                                               "VA oscillator (wave below)", "FM, 4 operators (below)",
+		                                               "Modal resonator (struck; EXT jack excites)"};
 		static const std::vector<std::string> kSrc2 = {"Off (nothing computed)", "Internal oscillator (triangle)", "External (EXT jack)",
-		                                               "VA oscillator (wave below)", "FM, 4 operators (below)"};
+		                                               "VA oscillator (wave below)", "FM, 4 operators (below)",
+		                                               "Modal resonator (struck; EXT jack excites)"};
 		static const std::vector<std::string> kWaves = {"Sine", "Triangle", "Saw", "Pulse"};
 		for (int s = 0; s < 2; s++) {
 			menu->addChild(createIndexSubmenuItem(s == 0 ? "Source 1 (VCO)" : "Source 2 (MOD)", s == 0 ? kSrc1 : kSrc2,
@@ -1223,6 +1225,20 @@ struct MinotaurWidget : ModuleWidget {
 			                                 }));
 			menu->addChild(createSubmenuItem(string::f("Source %d FM", s + 1), m->menu.source[s] == SourceKind::Fm ? "" : "not selected",
 			                                 [=](Menu* sm) { appendFmMenu(sm, m->menu.fm[s]); }));
+			menu->addChild(createSubmenuItem(string::f("Source %d modal", s + 1), m->menu.source[s] == SourceKind::Modal ? "" : "not selected",
+			                                 [=](Menu* sm) {
+				                                 ModalParams* p = &m->menu.modal[s];
+				                                 std::vector<std::string> mats;
+				                                 for (int i = 0; i < kModalMaterials; i++) mats.push_back(modalMaterialName(i));
+				                                 sm->addChild(createIndexSubmenuItem("Material", mats, [=]() { return int(p->material); },
+				                                                                     [=](int i) { p->material = uint8_t(i); }));
+				                                 sm->addChild(createIndexSubmenuItem("Modes", {"8", "16", "24", "32"}, [=]() { return p->modes / 8 - 1; },
+				                                                                     [=](int i) { p->modes = uint8_t(8 * (i + 1)); }));
+				                                 sm->addChild(new SettingSlider(&p->decay, "Decay (50 ms .. 10 s)", 0.f, 1.f, 0.5f));
+				                                 sm->addChild(new SettingSlider(&p->damping, "Damping of the high modes", 0.f, 1.f, 0.4f));
+				                                 sm->addChild(new SettingSlider(&p->brightness, "Brightness", 0.f, 1.f, 0.5f));
+				                                 sm->addChild(new SettingSlider(&p->stretch, "Inharmonicity", 0.f, 1.f, 0.f));
+			                                 }));
 		}
 		menu->addChild(createIndexSubmenuItem("Character", {"Clean (exact)", "Analog", "Worn"}, [=]() { return int(m->menu.character); },
 		                                      [=](int i) { m->menu.character = Character(i); }));

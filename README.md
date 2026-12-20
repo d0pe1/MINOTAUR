@@ -25,7 +25,7 @@ being referenced; no Moog code, firmware, circuits or artwork are used.
 | M2 signal graph + CHARACTER | done: `voice.hpp`, `instrument.hpp`, 40 checks green, ~2.5 % of a core |
 | M3 VCV module | done: 52 HP panel, clickable step grid, 50 params / 25 inputs / 15 outputs, saves and reloads exactly; checked in Rack Pro 2.6.6 (sandbox) |
 | M5 workstation | done: per-step probability, ratchets, glide, conditions, up to 8 parameter locks; step editor; freeze, mutate, reverse, invert, drift; 8 snapshots with recall now / next step / next bar; undo |
-| M4 engines | VA (sine, triangle, PolyBLEP saw and pulse with PWM, thru-zero safe) and FM (4 operators, 6 algorithms, feedback, per-operator decay) done; wavetable and modal next |
+| M4 engines | VA (sine, triangle, PolyBLEP saw and pulse with PWM, thru-zero safe), FM (4 operators, 6 algorithms, feedback, per-operator decay) and modal (8–32 resonators, 5 materials, struck by steps, EXT jack excites) done; wavetable next |
 | M6 agent/live | open |
 
 ![MINOTAUR panel](docs/img/panel.png)
@@ -112,7 +112,10 @@ Tools: [tools/tools.md](tools/tools.md).
   CV, sources (Off / Internal / External / **VA**: sine, triangle, band-limited saw or pulse
   with pulse width; **FM**: 4 operators A–D in 6 algorithms with feedback on the top one,
   each with a ratio, a level or index, and a decay restarted by every step; per slot, and
-  thru-zero FM from MOD still reaches a VA or FM slot 1), CHARACTER (Clean /
+  thru-zero FM from MOD still reaches a VA or FM slot 1; **Modal**: 8–32 resonators shaped
+  as a string, bar, membrane, bell or glass, with decay, damping of the highs, brightness
+  and inharmonicity, struck by every played step; its EXT jack excites it continuously, so
+  another module can make it sing), CHARACTER (Clean /
   Analog / Worn), a new analog
   unit, oversampling, mixer curve, folder model, FM tracking, MOD range, full CV range,
   filter on to high-pass, equal-power blend, limiter, clear, reseed.

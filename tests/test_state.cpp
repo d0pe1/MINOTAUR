@@ -39,7 +39,8 @@ static bool sameMenu(const MenuSettings& a, const MenuSettings& b) {
 	       a.modRange == b.modRange && a.fullCvRange == b.fullCvRange && a.filterHp == b.filterHp && a.blendEqualPower == b.blendEqualPower && a.limiter == b.limiter &&
 	       a.unipolar == b.unipolar && a.resetRecallsBuffer == b.resetRecallsBuffer && a.glideTime == b.glideTime &&
 	       a.vaWave[0] == b.vaWave[0] && a.vaWave[1] == b.vaWave[1] && a.vaPw[0] == b.vaPw[0] && a.vaPw[1] == b.vaPw[1] &&
-	       sameFm(a.fm[0], b.fm[0]) && sameFm(a.fm[1], b.fm[1]);
+	       sameFm(a.fm[0], b.fm[0]) && sameFm(a.fm[1], b.fm[1]) && a.modal[0].material == b.modal[0].material &&
+	       a.modal[0].modes == b.modal[0].modes && a.modal[0].stretch == b.modal[0].stretch && a.modal[1].decay == b.modal[1].decay;
 }
 
 static bool sameFuture(Sequencer a, Sequencer b, int ticks) {
@@ -113,6 +114,9 @@ int main() {
 	m.fm[1].level[3] = 0.875f;
 	m.fm[1].decay[1] = 0.125f;
 	m.fm[1].feedback = 0.625f;
+	m.modal[0].material = 3;
+	m.modal[0].modes = 24;
+	m.modal[0].stretch = 0.375f;
 
 	// SER-001: save -> load -> save is identical, and the loaded state has the same future.
 	json_t* j1 = patchToJson(q.s, m, nullptr);
@@ -183,7 +187,7 @@ int main() {
 	{
 		json_t* j = json_loads("{\"schema\":\"minotaur.patch\",\"sequencer\":{\"mode\":9,\"scale\":99,\"banks\":[{\"length\":40,"
 		                       "\"cv\":[99,-1e9,\"x\",null,1.5]}],\"heads\":[{\"pos\":200}],\"rng\":{\"cvA\":{\"state\":\"1\",\"inc\":\"2\"}}},"
-		                       "\"settings\":{\"oversample\":3,\"character\":7,\"sources\":[5,2]}}",
+		                       "\"settings\":{\"oversample\":3,\"character\":7,\"sources\":[9,2]}}",
 		                       0, nullptr);
 		Sequencer t(9);
 		SeqState before = t.s;

@@ -34,6 +34,7 @@ struct MenuSettings {
 	VaWave vaWave[2] = {VaWave::Saw, VaWave::Pulse}; // the wave of a VA source slot
 	float vaPw[2] = {0.5f, 0.5f};                   // its pulse width
 	FmParams fm[2];                                 // an FM source slot's operators
+	ModalParams modal[2];                           // a modal source slot's resonators
 	bool unipolar = false, resetRecallsBuffer = false;
 };
 
@@ -348,6 +349,12 @@ inline json_t* menuToJson(const MenuSettings& m) {
 		json_array_append_new(fm, j);
 	}
 	json_object_set_new(o, "fm", fm);
+	json_t* md = json_array();
+	for (const ModalParams& p : m.modal)
+		json_array_append_new(md, json_pack("{s:i,s:i,s:f,s:f,s:f,s:f}", "material", int(p.material), "modes", int(p.modes), "decay",
+		                                    double(p.decay), "damping", double(p.damping), "brightness", double(p.brightness), "stretch",
+		                                    double(p.stretch)));
+	json_object_set_new(o, "modal", md);
 	json_object_set_new(o, "filterHp", json_boolean(m.filterHp));
 	json_object_set_new(o, "blendEqualPower", json_boolean(m.blendEqualPower));
 	json_object_set_new(o, "limiter", json_boolean(m.limiter));
@@ -405,6 +412,22 @@ inline void menuFromJson(json_t* o, MenuSettings& m) {
 			}
 			json_t* fb = json_object_get(j, "feedback");
 			if (json_is_number(fb) && json_number_value(fb) >= 0.0 && json_number_value(fb) <= 1.0) f.feedback = float(json_number_value(fb));
+		}
+	if (json_t* md = json_object_get(o, "modal"); json_is_array(md))
+		for (int s = 0; s < 2 && s < int(json_array_size(md)); s++) {
+			json_t* j = json_array_get(md, size_t(s));
+			if (!json_is_object(j)) continue;
+			ModalParams& p = m.modal[s];
+			getInt(j, "material", p.material, 0, kModalMaterials - 1);
+			getInt(j, "modes", p.modes, 8, kModalMax);
+			auto unit = [&](const char* k, float& v) {
+				json_t* x = json_object_get(j, k);
+				if (json_is_number(x) && json_number_value(x) >= 0.0 && json_number_value(x) <= 1.0) v = float(json_number_value(x));
+			};
+			unit("decay", p.decay);
+			unit("damping", p.damping);
+			unit("brightness", p.brightness);
+			unit("stretch", p.stretch);
 		}
 	getBool(o, "filterHp", m.filterHp);
 	getBool(o, "blendEqualPower", m.blendEqualPower);

@@ -118,6 +118,7 @@ inline void voiceParamsFromKnobs(const float* k, const MenuSettings& m, VoicePar
 		vp.vaWave[i] = m.vaWave[i];
 		vp.vaPw[i] = m.vaPw[i];
 		vp.fm[i] = m.fm[i];
+		vp.modal[i] = m.modal[i];
 	}
 	vp.vcoFreq = k[pid::VCO_FREQ];
 	vp.vcoEg1Amt = k[pid::VCO_EG];

@@ -23,8 +23,42 @@ constexpr float kC4 = 261.6256f;
 
 // Saved as integers: append only. Internal = the Labyrinth-style source (slot 1 sine, slot 2
 // triangle). Va = a virtual-analog oscillator with a selectable wave (M4a).
-enum class SourceKind : uint8_t { Off = 0, Internal = 1, External = 2, Va = 3, Fm = 4 };
-constexpr int kSourceKinds = 5;
+enum class SourceKind : uint8_t { Off = 0, Internal = 1, External = 2, Va = 3, Fm = 4, Modal = 5 };
+constexpr int kSourceKinds = 6;
+
+// ---- Modal engine (M4c): a bank of two-pole resonators, struck by every played step and
+// optionally excited continuously by the slot's EXT jack (EXCITE IN, spec §7.2). ----------
+constexpr int kModalMax = 32;
+constexpr int kModalMaterials = 5;
+inline const char* modalMaterialName(int m) {
+	static const char* n[kModalMaterials] = {"String", "Bar", "Membrane", "Bell", "Glass"};
+	return m >= 0 && m < kModalMaterials ? n[m] : "String";
+}
+// Mode k's frequency ratio (k from 0) for a material; `stretch` 0..1 adds inharmonicity.
+inline float modalRatio(int material, int k, float stretch) {
+	static const float membrane[16] = {1.f, 1.594f, 2.136f, 2.296f, 2.653f, 2.918f, 3.156f, 3.501f,
+	                                   3.600f, 4.059f, 4.230f, 4.602f, 4.832f, 4.903f, 5.131f, 5.412f};
+	static const float bell[16] = {0.5f, 1.f, 1.183f, 1.506f, 2.f, 2.514f, 2.662f, 3.011f,
+	                               4.166f, 5.433f, 6.796f, 8.215f, 9.682f, 11.18f, 12.70f, 14.25f};
+	const float n = float(k + 1);
+	float r;
+	switch (material) {
+		case 1: r = (2.f * n + 1.f) * (2.f * n + 1.f) / 9.f; break; // free bar: 1, 2.78, 5.44, 9, ...
+		case 2: r = k < 16 ? membrane[k] : membrane[15] + 0.25f * float(k - 15); break;
+		case 3: r = k < 16 ? bell[k] : bell[15] + 1.6f * float(k - 15); break;
+		case 4: r = std::pow(n, 1.35f); break; // glass: stretched
+		default: r = n; // string: harmonic
+	}
+	return r * std::sqrt(1.f + 0.02f * stretch * n * n); // stiffness-style stretch
+}
+struct ModalParams {
+	uint8_t material = 1;  // bar
+	uint8_t modes = 16;    // 8 .. 32
+	float decay = 0.5f;    // 0..1: 50 ms .. 10 s
+	float damping = 0.4f;  // 0..1: how much faster the high modes die
+	float brightness = 0.5f; // 0..1: dark .. bright mode levels
+	float stretch = 0.f;   // 0..1: inharmonicity added to the material
+};
 
 // ---- FM engine (M4b): 4 sine operators A..D per slot, phase-modulated (DX-style) --------
 // Algorithms have stable IDs (saved): operator graph, which ops are heard, which op takes the
@@ -129,6 +163,7 @@ struct VoiceParams {
 	VaWave vaWave[2] = {VaWave::Saw, VaWave::Pulse}; // [EXT] the wave of a VA slot
 	float vaPw[2] = {0.5f, 0.5f};                   // [EXT] its pulse width, 0.05 .. 0.95
 	FmParams fm[2];                                 // [EXT] an FM slot's operators
+	ModalParams modal[2];                           // [EXT] a modal slot's resonators
 	float vcoFreq = 0.5f;              // vcoKnobHz(): 6.875 Hz .. 1760 Hz, noon 110 Hz
 	float modFreq = 0.5f;               // modKnobHz(modRange)
 	ModRange modRange = ModRange::Audio; // [EXT]
@@ -321,6 +356,10 @@ public:
 		const bool int1 = P.source[0] == SourceKind::Internal, int2 = P.source[1] == SourceKind::Internal;
 		const bool va1 = P.source[0] == SourceKind::Va, va2 = P.source[1] == SourceKind::Va;
 		const bool fm1 = P.source[0] == SourceKind::Fm, fm2 = P.source[1] == SourceKind::Fm;
+		const bool md1 = P.source[0] == SourceKind::Modal, md2 = P.source[1] == SourceKind::Modal;
+		if (md1) modalCoefs(mdS[0], P.modal[0], f1, srO);
+		if (md2) modalCoefs(mdS[1], P.modal[1], f2, srO);
+		const float strike = in.eg1Trig > 0.f ? in.eg1Trig : 0.f; // every played step strikes a modal slot
 		// FM operator envelopes: per-(oversampled-)sample decay factors, restarted with EG1.
 		const bool fmTrig = in.eg1Trig > 0.f;
 		for (int s = 0; s < 2; s++) {
@@ -387,7 +426,10 @@ public:
 		for (int k = 0; k < os; k++) {
 			// MOD VCO (slot 2): triangle, hard-synced by M VCO SYNC.
 			float s2 = 0.f;
-			if (fm2) {
+			if (md2) {
+				s2 = modalSample(mdS[1], k == 0 ? strike : 0.f, in.ext2 / 5.f);
+				o.sourceSamples = ++sourceCount;
+			} else if (fm2) {
 				if (syncEdge && k == 0) fmS[1].sync();
 				s2 = fmSample(fmS[1], P.fm[1], double(f2 * dto), fmCoef[1], fmTrig && k == 0);
 				if (amt > 0.f) s2 = an.vco(1, s2, amt, slewA);
@@ -406,7 +448,11 @@ public:
 			}
 			// VCO (slot 1): sine with thru-zero FM, the phase increment may run backwards.
 			float s1 = 0.f;
-			if (fm1) {
+			if (md1) {
+				// Not a phase oscillator: MOD can't frequency-modulate it (fmApplicable says so).
+				s1 = modalSample(mdS[0], k == 0 ? strike : 0.f, in.ext1 / 5.f);
+				o.sourceSamples = ++sourceCount;
+			} else if (fm1) {
 				// Thru-zero FM from MOD reaches every operator, scaled by its ratio.
 				s1 = fmSample(fmS[0], P.fm[0], double((f1 + dev * s2) * dto), fmCoef[0], fmTrig && k == 0);
 				if (amt > 0.f) s1 = an.vco(0, s1, amt, slewA);
@@ -519,6 +565,63 @@ private:
 		}
 	};
 	FmState fmS[2];
+
+	// Modal state per slot. Resonator: y = c1*y1 - c2*y2 + sin(w)*x, so a unit impulse rings at
+	// unit amplitude r^n; mode levels a sum to 1, so a strike stays within ±1.
+	struct ModalState {
+		float y1[kModalMax] = {}, y2[kModalMax] = {};
+		float c1[kModalMax] = {}, c2[kModalMax] = {}, g[kModalMax] = {}, a[kModalMax] = {}, extG[kModalMax] = {};
+		int n = 0, countdown = 0;
+		float lastHz = -1.f;
+		ModalParams lastP;
+	};
+	ModalState mdS[2];
+	// Coefficients at control rate (every 16 samples, or at once when something changed).
+	static void modalCoefs(ModalState& st, const ModalParams& p, float hz, float srO) {
+		const bool same = std::fabs(hz - st.lastHz) < 1e-3f * hz && p.material == st.lastP.material && p.modes == st.lastP.modes &&
+		                  p.decay == st.lastP.decay && p.damping == st.lastP.damping && p.brightness == st.lastP.brightness &&
+		                  p.stretch == st.lastP.stretch;
+		if (same && st.countdown-- > 0) return;
+		st.countdown = 16;
+		st.lastHz = hz;
+		st.lastP = p;
+		const int want = p.modes < 8 ? 8 : (p.modes > kModalMax ? kModalMax : p.modes);
+		const float T0 = 0.05f * std::pow(200.f, clamp01(p.decay)); // 50 ms .. 10 s
+		const float tilt = 2.f * (1.f - clamp01(p.brightness));     // level ~ 1 / k^tilt
+		float sum = 0.f;
+		int n = 0;
+		for (int k = 0; k < want; k++) {
+			const float f = hz * modalRatio(p.material, k, clamp01(p.stretch));
+			if (f >= 0.45f * srO) break;
+			const float w = 6.2831853f * f / srO;
+			const float T = T0 / (1.f + 3.f * clamp01(p.damping) * float(k));
+			const float r = std::exp(-6.9078f / (T * srO));
+			st.c1[k] = 2.f * r * std::cos(w);
+			st.c2[k] = r * r;
+			st.g[k] = std::sin(w);
+			st.extG[k] = 2.f * (1.f - r) * st.g[k]; // a continuous exciter at resonance: about unity gain (|H| ~ 1 / (2 (1-r) sin w))
+			st.a[k] = std::pow(float(k + 1), -tilt);
+			sum += st.a[k];
+			n = k + 1;
+		}
+		for (int k = 0; k < n; k++) st.a[k] /= (sum > 0.f ? sum : 1.f);
+		for (int k = n; k < st.n; k++) st.y1[k] = st.y2[k] = 0.f; // modes now above Nyquist: silence them
+		st.n = n;
+	}
+	// strike: impulse height this sample (0 if none); ext: a continuous exciter (volts / 5).
+	static float modalSample(ModalState& st, float strike, float ext) {
+		float out = 0.f;
+		for (int k = 0; k < st.n; k++) {
+			const float x = st.g[k] * strike + st.extG[k] * ext;
+			const float y = st.c1[k] * st.y1[k] - st.c2[k] * st.y2[k] + x;
+			st.y2[k] = st.y1[k];
+			st.y1[k] = y;
+			out += st.a[k] * y;
+		}
+		// A strike rings at most at ±1; strikes landing on a still-ringing body add up, so the
+		// sum is soft-saturated (like a real body driven hard) and can never run away.
+		return fastTanh(out);
+	}
 	float fmCoef[2][4] = {{1.f, 1.f, 1.f, 1.f}, {1.f, 1.f, 1.f, 1.f}};
 	// One FM sample: operators computed D..A, so a modulator (always a higher letter in every
 	// algorithm) is ready before what it modulates. inc = phase step at ratio 1 (may be < 0).

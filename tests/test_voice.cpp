@@ -580,7 +580,64 @@ static void testFm() {
 	check(ok && peak <= 5.0001, "every algorithm at full index, full feedback and thru-zero FM: finite, within ±5 V", peak, 5.0);
 }
 
+// M4c: the modal source.
+static void testModal() {
+	std::printf("\n-- modal source --\n");
+	VoiceParams P;
+	P.oversample = 1;
+	P.vcoFreq = 0.5f; // 110 Hz
+	P.source[0] = SourceKind::Modal;
+	P.modal[0].material = 0; // string: harmonic
+	P.modal[0].decay = 0.3f; // T0 ~ 0.25 s to -60 dB
+	P.modal[0].brightness = 0.7f;
+	const double f = 110.0;
+	auto vco = [](const std::vector<VoiceOut>& o, int from, int n) {
+		std::vector<double> x;
+		for (int i = from; i < from + n && i < int(o.size()); i++) x.push_back(o[size_t(i)].vco);
+		return x;
+	};
+	auto strikeAt0 = [](int i, VoiceIn& in) { in.eg1Trig = i == 2400 ? 1.f : 0.f; };
+	auto o = render(P, 48000, strikeAt0);
+	double before = 0, early = 0, late = 0;
+	for (int i = 0; i < 2400; i++) before = std::fmax(before, std::fabs(o[size_t(i)].vco));
+	for (int i = 2400; i < 4800; i++) early += o[size_t(i)].vco * o[size_t(i)].vco;
+	for (int i = 2400 + 14400; i < 2400 + 16800; i++) late += o[size_t(i)].vco * o[size_t(i)].vco;
+	check(before == 0.0, "modal: silent until struck");
+	check(late < 1e-4 * early, "modal: a strike decays (300 ms later < -40 dB at decay 30 %)", late / early, 1e-4);
+	const int per = int(SR / f * 8.0 + 0.5);
+	const auto x = vco(o, 2400, per);
+	check(tone(x, f, SR) > 5.0 * tone(x, 1.5 * f, SR), "modal string rings at its pitch", tone(x, f, SR), tone(x, 1.5 * f, SR));
+
+	VoiceParams B = P;
+	B.modal[0].material = 1; // bar: 1, 2.78, 5.44, ...
+	B.modal[0].brightness = 1.f;
+	const auto y = vco(render(B, 12000, strikeAt0), 2400, per);
+	check(tone(y, 2.7778 * f, SR) > 3.0 * tone(y, 2.0 * f, SR), "modal bar: its second mode at 2.78x, not 2x",
+	      tone(y, 2.7778 * f, SR), tone(y, 2.0 * f, SR));
+
+	// Fast strikes on a long decay, and noise into EXCITE IN: bounded and finite.
+	VoiceParams L = P;
+	L.modal[0].decay = 1.f;
+	L.modal[0].modes = 32;
+	L.modal[0].brightness = 1.f;
+	auto hard = render(L, 48000, [](int i, VoiceIn& in) {
+		in.eg1Trig = (i % 437) == 0 ? 1.f : 0.f; // about every 4 periods
+		in.ext1 = 5.f * float(std::sin(i * 0.37) * std::sin(i * 0.011));
+	});
+	check(allFinite(hard) && maxAbs(hard, &VoiceOut::vco) <= 5.0001, "modal: repeated strikes on a 10 s decay plus EXCITE IN stay within ±5 V",
+	      maxAbs(hard, &VoiceOut::vco), 5.0);
+	VoiceParams E = P;
+	E.modal[0].decay = 0.6f;
+	auto ex = render(E, 24000, [](int i, VoiceIn& in) { in.ext1 = 5.f * float(std::sin(6.2831853 * 110.0 * i / 48000.0)); });
+	check(rms(ex, &VoiceOut::vco, 12000) > 0.1 && rms(ex, &VoiceOut::vco, 12000) < 2.5,
+	      "modal: a continuous exciter on the EXT jack makes it sing, near its own level (not into the saturator)", rms(ex, &VoiceOut::vco, 12000), 2.5);
+	VoiceParams F = P;
+	F.fmAmt = 0.5f;
+	check(!render(F, 480).back().fmApplicable, "modal slot 1 reports FM as not applicable");
+}
+
 int main() {
+	testModal();
 	testFm();
 	testVa();
 	testKnobMaps();
