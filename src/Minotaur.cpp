@@ -150,7 +150,12 @@ struct Minotaur : Module {
 		uint8_t prob[2][kBankSteps] = {}, ratchet[2][kBankSteps] = {};
 		bool glide[2][kBankSteps] = {};
 		uint8_t cond[2][kBankSteps] = {};
-		uint8_t lockParam[2][kBankSteps][kLocks] = {};
+		uint8_t lockParam[2][kBankSteps][kLocks];
+		Display() { // a plain step, also in the browser preview: no locks, 100 %, one trigger
+			std::memset(lockParam, kNoLock, sizeof lockParam);
+			std::memset(prob, 100, sizeof prob);
+			std::memset(ratchet, 1, sizeof ratchet);
+		}
 		uint16_t lockVal[2][kBankSteps][kLocks] = {};
 		bool frozen = false, snapValid[kSnapshots] = {};
 		int len[2] = {8, 8};
