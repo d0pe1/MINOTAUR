@@ -9,6 +9,8 @@
 #include "state_json.hpp"
 
 #include <atomic>
+#include <cstring>
+#include <memory>
 
 using namespace minotaur;
 
@@ -39,12 +41,66 @@ struct CvRangeQuantity : ParamQuantity {
 	void setDisplayValue(float v) override { setValue(clamp(v / scale(), 0.f, 1.f)); }
 };
 
-enum class Op : uint8_t { Toggle, SetMode, Clear, Reseed, Reset, BufferSave, BufferRecall, RotateReset, WriteReset, ChainSnap };
+enum class Op : uint8_t {
+	Toggle, SetMode, Clear, Reseed, Reset, BufferSave, BufferRecall, RotateReset, WriteReset, ChainSnap,
+	// M5
+	SetStep,    // a bank, b step, v = packStep()
+	Reverse,    // a head
+	Invert,     // a head
+	Drift,      // a head, v = millivolts
+	MutateOnce, // a head, v = strength in 1/1000
+	Freeze,     // a = on
+	SnapSave,   // a slot
+	SnapRecall, // a slot
+	SetContent, // a = mailbox slot (undo / redo; records no undo itself)
+};
 struct Cmd {
 	Op op;
 	uint8_t a = 0, b = 0;
 	uint64_t v = 0;
 };
+// Which commands change the stored music, and so get an undo step.
+inline bool undoable(Op o) {
+	switch (o) {
+		case Op::Toggle: case Op::Clear: case Op::BufferRecall: case Op::RotateReset: case Op::WriteReset:
+		case Op::SetStep: case Op::Reverse: case Op::Invert: case Op::Drift: case Op::MutateOnce:
+		case Op::Freeze: case Op::SnapSave: case Op::SnapRecall: return true;
+		default: return false;
+	}
+}
+inline const char* opName(Op o) {
+	switch (o) {
+		case Op::Toggle: return "MINOTAUR step";
+		case Op::SetStep: return "MINOTAUR step edit";
+		case Op::Clear: return "MINOTAUR clear";
+		case Op::BufferRecall: return "MINOTAUR buffer recall";
+		case Op::Reverse: return "MINOTAUR reverse";
+		case Op::Invert: return "MINOTAUR invert";
+		case Op::Drift: return "MINOTAUR drift";
+		case Op::MutateOnce: return "MINOTAUR mutate";
+		case Op::Freeze: return "MINOTAUR freeze";
+		case Op::SnapSave: return "MINOTAUR snapshot save";
+		case Op::SnapRecall: return "MINOTAUR snapshot recall";
+		default: return "MINOTAUR edit";
+	}
+}
+// A Step in one command word: bit 0 gate, 1 glide, 2-4 ratchet, 8-14 probability, 32-63 the
+// voltage's float bits.
+inline uint64_t packStep(const Step& s) {
+	uint32_t f;
+	std::memcpy(&f, &s.cv, 4);
+	return uint64_t(s.gate) | uint64_t(s.glide) << 1 | uint64_t(s.ratchet & 7) << 2 | uint64_t(s.prob & 127) << 8 | uint64_t(f) << 32;
+}
+inline Step unpackStep(uint64_t v) {
+	Step s;
+	s.gate = v & 1;
+	s.glide = (v >> 1) & 1;
+	s.ratchet = uint8_t((v >> 2) & 7);
+	s.prob = uint8_t((v >> 8) & 127);
+	const uint32_t f = uint32_t(v >> 32);
+	std::memcpy(&s.cv, &f, 4);
+	return s;
+}
 
 } // namespace
 
@@ -84,6 +140,9 @@ struct Minotaur : Module {
 	struct Display {
 		bool gate[2][kBankSteps] = {};
 		float cv[2][kBankSteps] = {};
+		uint8_t prob[2][kBankSteps] = {}, ratchet[2][kBankSteps] = {};
+		bool glide[2][kBankSteps] = {};
+		bool frozen = false, snapValid[kSnapshots] = {};
 		int len[2] = {8, 8};
 		int play[2] = {0, 0}, write[2] = {0, 0}; // addresses in each head's space
 		bool chained = false, running = false, classic = false;
@@ -279,6 +338,7 @@ struct Minotaur : Module {
 			sp.range[h] = cvRangeScale(params[RANGE1_PARAM + h].getValue(), menu.fullCvRange);
 		}
 		sp.egTrigMix = params[EG_MIX_PARAM].getValue();
+		sp.glideFraction = menu.glideTime == 0 ? 0.25f : (menu.glideTime == 2 ? 1.f : 0.5f);
 		sp.unipolar = menu.unipolar;
 		sp.resetRecallsBuffer = menu.resetRecallsBuffer;
 
@@ -397,8 +457,12 @@ struct Minotaur : Module {
 		Display d;
 		for (int b = 0; b < 2; b++) {
 			for (int i = 0; i < kBankSteps; i++) {
-				d.gate[b][i] = q.s.banks[b].steps[i].gate;
-				d.cv[b][i] = q.s.banks[b].steps[i].cv;
+				const Step& st = q.s.banks[b].steps[i];
+				d.gate[b][i] = st.gate;
+				d.cv[b][i] = st.cv;
+				d.prob[b][i] = st.prob;
+				d.ratchet[b][i] = st.ratchet;
+				d.glide[b][i] = st.glide;
 			}
 			d.len[b] = q.bankLen(b);
 			d.play[b] = q.playPos(b);
@@ -408,6 +472,8 @@ struct Minotaur : Module {
 		d.chained = isChained(q.s.mode);
 		d.running = q.s.running;
 		d.classic = isReference(q.s.mode);
+		d.frozen = q.s.frozen;
+		for (int i = 0; i < kSnapshots; i++) d.snapValid[i] = q.s.snaps[i].valid;
 		disp = d;
 	}
 
@@ -432,10 +498,36 @@ struct Minotaur : Module {
 
 	bool fmInapplicable = false;
 
+	// ---- undo (audio thread records, UI thread turns records into Rack history) ----------
+	struct UndoRec {
+		Op op;
+		uint8_t a, b;
+		Sequencer::Content before, after;
+	};
+	// UI thread: the next finished edit, if any.
+	bool popUndo(UndoRec& out) {
+		const uint32_t t = uTail.load(std::memory_order_relaxed);
+		if (t == uHead.load(std::memory_order_acquire)) return false;
+		out = undoRing[t % kUndo];
+		uTail.store(t + 1, std::memory_order_release);
+		return true;
+	}
+	// UI thread: put a whole content back (undo / redo).
+	void pushContent(const Sequencer::Content& c) {
+		const uint32_t slot = mailNext++ % kMail;
+		mail[slot] = c;
+		push(Cmd{Op::SetContent, uint8_t(slot)});
+	}
+
 private:
 	static constexpr uint32_t kQueue = 64;
 	Cmd queue[kQueue];
 	std::atomic<uint32_t> qHead{0}, qTail{0};
+	static constexpr uint32_t kUndo = 8, kMail = 4;
+	UndoRec undoRing[kUndo];
+	std::atomic<uint32_t> uHead{0}, uTail{0};
+	Sequencer::Content mail[kMail];
+	uint32_t mailNext = 0; // UI thread only
 	dsp::BooleanTrigger flipBtn[2], shiftBtn[2], resetBtn, advanceBtn, saveBtn, recallBtn, trigBtn;
 	Schmitt runIn;
 	int lastLen[2] = {8, 8}, lastWofs[2] = {0, 0}, lastScale = kScaleMajor;
@@ -447,7 +539,27 @@ private:
 		Sequencer& q = inst.engine.seq;
 		for (; t != h; t++) {
 			const Cmd& c = queue[t % kQueue];
+			// An undoable edit is recorded with the content before and after it. If the UI has
+			// not collected the last records yet, the edit still happens, unrecorded.
+			const uint32_t uh = uHead.load(std::memory_order_relaxed);
+			const bool record = undoable(c.op) && uh - uTail.load(std::memory_order_acquire) < kUndo;
+			if (record) {
+				UndoRec& r = undoRing[uh % kUndo];
+				r.op = c.op;
+				r.a = c.a;
+				r.b = c.b;
+				r.before = q.content();
+			}
 			switch (c.op) {
+				case Op::SetStep: q.setStep(c.a, c.b, unpackStep(c.v)); break;
+				case Op::Reverse: q.reverse(c.a); break;
+				case Op::Invert: q.invertCv(c.a); break;
+				case Op::Drift: q.driftCv(c.a, float(c.v) / 1000.f); break;
+				case Op::MutateOnce: q.mutateOnce(c.a, float(c.v) / 1000.f); break;
+				case Op::Freeze: q.setFrozen(c.a != 0); break;
+				case Op::SnapSave: q.snapshotSave(c.a); break;
+				case Op::SnapRecall: q.snapshotRecall(c.a); break;
+				case Op::SetContent: q.setContent(mail[c.a % kMail]); break;
 				case Op::Toggle: q.toggleStep(c.a, c.b); break;
 				case Op::SetMode: {
 					const bool chained = isChained(q.s.mode);
@@ -464,6 +576,10 @@ private:
 				case Op::WriteReset: q.writeOffsetReset(c.a); break;
 				case Op::ChainSnap: q.rotateReset(1); break;
 			}
+			if (record) {
+				undoRing[uh % kUndo].after = q.content();
+				uHead.store(uh + 1, std::memory_order_release);
+			}
 		}
 		qTail.store(t, std::memory_order_release);
 	}
@@ -475,6 +591,88 @@ namespace {
 
 const NVGcolor kRed = nvgRGB(0xe0, 0x3a, 0x2e), kGreen = nvgRGB(0x3c, 0xe0, 0x6a), kCyan = nvgRGB(0x40, 0xc8, 0xf0),
                kAmber = nvgRGB(0xff, 0xa8, 0x3a), kDim = nvgRGB(0x9a, 0xa0, 0xa8), kBronze = nvgRGB(0xd0, 0x8a, 0x5a);
+
+// ---- the step editor: the grid's right-click and the module menu's "Edit steps" (so
+// RackMCP's menu tools reach every step field, spec §11.3) ----------------------------------
+
+Step shownStep(const Minotaur* m, int b, int i) {
+	const Minotaur::Display& d = m->disp;
+	Step s;
+	s.gate = d.gate[b][i];
+	s.cv = d.cv[b][i];
+	s.prob = d.prob[b][i];
+	s.ratchet = d.ratchet[b][i];
+	s.glide = d.glide[b][i];
+	return s;
+}
+void sendStep(Minotaur* m, int b, int i, const Step& s) { m->push(Cmd{Op::SetStep, uint8_t(b), uint8_t(i), packStep(s)}); }
+
+// Voltage (field 0) or probability (field 1) of one step, as a menu slider.
+struct StepFieldQuantity : Quantity {
+	Minotaur* m = nullptr;
+	int b = 0, i = 0, field = 0;
+	float v = 0.f; // what was last set: the module's display copy trails by a few samples
+	void setValue(float x) override {
+		v = clamp(x, getMinValue(), getMaxValue());
+		Step s = shownStep(m, b, i);
+		if (field == 0) s.cv = v;
+		else s.prob = uint8_t(std::round(v));
+		sendStep(m, b, i, s);
+	}
+	float getValue() override { return v; }
+	float getMinValue() override { return field == 0 ? -5.f : 0.f; }
+	float getMaxValue() override { return field == 0 ? 5.f : 100.f; }
+	float getDefaultValue() override { return field == 0 ? 0.f : 100.f; }
+	std::string getLabel() override { return field == 0 ? "Stored voltage" : "Probability"; }
+	std::string getUnit() override { return field == 0 ? " V" : " %"; }
+	int getDisplayPrecision() override { return 3; }
+};
+struct StepFieldSlider : ui::Slider {
+	StepFieldSlider(Minotaur* m, int b, int i, int field) {
+		auto* q = new StepFieldQuantity;
+		q->m = m;
+		q->b = b;
+		q->i = i;
+		q->field = field;
+		const Step s = shownStep(m, b, i);
+		q->v = field == 0 ? s.cv : float(s.prob);
+		quantity = q;
+		box.size.x = 220.f;
+	}
+	~StepFieldSlider() override { delete quantity; }
+};
+
+std::string stepSummary(const Minotaur* m, int b, int i) {
+	const Step s = shownStep(m, b, i);
+	std::string t = string::f("%s %+.2f V", s.gate ? "on " : "off", s.cv);
+	if (!m->disp.classic) {
+		if (s.prob < 100) t += string::f("  %d%%", s.prob);
+		if (s.ratchet > 1) t += string::f("  x%d", s.ratchet);
+		if (s.glide) t += "  glide";
+	}
+	return t;
+}
+
+void appendStepMenu(Menu* menu, Minotaur* m, int b, int i) {
+	menu->addChild(createMenuLabel(string::f("SEQ%d step %d", b + 1, i + 1)));
+	menu->addChild(createCheckMenuItem("Gate", "", [=]() { return m->disp.gate[b][i]; },
+	                                   [=]() { m->push(Cmd{Op::Toggle, uint8_t(b), uint8_t(i)}); }));
+	menu->addChild(new StepFieldSlider(m, b, i, 0));
+	menu->addChild(new StepFieldSlider(m, b, i, 1));
+	menu->addChild(createIndexSubmenuItem("Ratchets", {"1 (no repeat)", "2", "3", "4"},
+	                                      [=]() { return clamp(int(m->disp.ratchet[b][i]) - 1, 0, kMaxRatchet - 1); },
+	                                      [=](int k) {
+		                                      Step s = shownStep(m, b, i);
+		                                      s.ratchet = uint8_t(k + 1);
+		                                      sendStep(m, b, i, s);
+	                                      }));
+	menu->addChild(createCheckMenuItem("Glide into this step", "", [=]() { return m->disp.glide[b][i]; }, [=]() {
+		Step s = shownStep(m, b, i);
+		s.glide = !s.glide;
+		sendStep(m, b, i, s);
+	}));
+	if (m->disp.classic) menu->addChild(createMenuLabel("Probability, ratchets and glide play in MINOTAUR mode"));
+}
 
 // Two rows of 16 steps. Row = bank. Filled red = gate on; the bar = stored voltage (centre
 // = 0 V); green frame = SEQ1's play head, cyan = SEQ2's; the small triangle = a write head.
@@ -526,6 +724,31 @@ struct StepGrid : widget::OpaqueWidget {
 				nvgRect(args.vg, x + w * 0.42f, v > 0 ? cy - v * h * 0.45f : cy, w * 0.16f, std::fabs(v) * h * 0.45f);
 				nvgFillColor(args.vg, nvgTransRGBA(kAmber, active ? 220 : 70));
 				nvgFill(args.vg);
+				if (d.classic) continue; // Classic ignores the extras: don't show them
+				const unsigned char a = active ? 230 : 70;
+				// Probability below 100 %: a white bar along the bottom, as long as the chance.
+				if (d.prob[b][i] < 100) {
+					nvgBeginPath(args.vg);
+					nvgRect(args.vg, x + 2.f, y + h - 2.f, (w - 4.f) * d.prob[b][i] / 100.f, 1.4f);
+					nvgFillColor(args.vg, nvgRGBA(0xf0, 0xf0, 0xf0, a));
+					nvgFill(args.vg);
+				}
+				// Ratchets: one dot per repeat along the top.
+				for (int k = 0; k < d.ratchet[b][i] && d.ratchet[b][i] > 1; k++) {
+					nvgBeginPath(args.vg);
+					nvgCircle(args.vg, x + 3.5f + k * 2.6f, y + 2.6f, 0.9f);
+					nvgFillColor(args.vg, nvgRGBA(0xf0, 0xf0, 0xf0, a));
+					nvgFill(args.vg);
+				}
+				// Glide: a slope in the lower left corner.
+				if (d.glide[b][i]) {
+					nvgBeginPath(args.vg);
+					nvgMoveTo(args.vg, x + 2.f, y + h - 4.f);
+					nvgLineTo(args.vg, x + w * 0.35f, y + h * 0.55f);
+					nvgStrokeColor(args.vg, nvgRGBA(0xf0, 0xf0, 0xf0, a));
+					nvgStrokeWidth(args.vg, 0.9f);
+					nvgStroke(args.vg);
+				}
 			}
 		for (int head = 0; head < 2; head++) {
 			int b, i;
@@ -550,10 +773,12 @@ struct StepGrid : widget::OpaqueWidget {
 		}
 	}
 	void onButton(const ButtonEvent& e) override {
-		if (e.action == GLFW_PRESS && e.button == GLFW_MOUSE_BUTTON_LEFT && module) {
+		if (e.action == GLFW_PRESS && module &&
+		    (e.button == GLFW_MOUSE_BUTTON_LEFT || e.button == GLFW_MOUSE_BUTTON_RIGHT)) {
 			const int b = e.pos.y < box.size.y / 2.f ? 0 : 1;
 			const int i = clamp(int(e.pos.x / (box.size.x / kCellsX)), 0, kBankSteps - 1);
-			module->push(Cmd{Op::Toggle, uint8_t(b), uint8_t(i)});
+			if (e.button == GLFW_MOUSE_BUTTON_LEFT) module->push(Cmd{Op::Toggle, uint8_t(b), uint8_t(i)});
+			else appendStepMenu(createMenu(), module, b, i);
 			e.consume(this);
 		}
 		OpaqueWidget::onButton(e);
@@ -571,7 +796,56 @@ struct DynLabel : PanelLabel {
 
 } // namespace
 
+// One edit in Rack's undo history: the sequence content before and after it.
+struct ContentAction : history::ModuleAction {
+	Op op = Op::SetStep;
+	uint8_t a = 0, b = 0;
+	double time = 0.0;
+	std::unique_ptr<Sequencer::Content> before, after;
+	Minotaur* target() const { return dynamic_cast<Minotaur*>(APP->engine->getModule(moduleId)); }
+	void undo() override {
+		if (Minotaur* m = target()) m->pushContent(*before);
+	}
+	void redo() override {
+		if (Minotaur* m = target()) m->pushContent(*after);
+	}
+};
+
 struct MinotaurWidget : ModuleWidget {
+	std::unique_ptr<Minotaur::UndoRec> rec{new Minotaur::UndoRec};
+	ContentAction* lastAction = nullptr; // compared, never dereferenced unless still on top
+
+	// Finished edits become undo steps. A slider drag sends a stream of edits to one step:
+	// they fold into one undo step while it stays on top of the history.
+	void step() override {
+		ModuleWidget::step();
+		Minotaur* m = getModule<Minotaur>();
+		if (!m) return;
+		while (m->popUndo(*rec)) {
+			const double now = system::getTime();
+			history::State* hs = APP->history;
+			const bool onTop = lastAction && !hs->actions.empty() && hs->actionIndex == int(hs->actions.size()) &&
+			                   hs->actions.back() == lastAction;
+			if (onTop && rec->op == Op::SetStep && lastAction->op == Op::SetStep && lastAction->a == rec->a &&
+			    lastAction->b == rec->b && now - lastAction->time < 1.0) {
+				*lastAction->after = rec->after;
+				lastAction->time = now;
+				continue;
+			}
+			auto* act = new ContentAction;
+			act->moduleId = m->id;
+			act->name = opName(rec->op);
+			act->op = rec->op;
+			act->a = rec->a;
+			act->b = rec->b;
+			act->time = now;
+			act->before.reset(new Sequencer::Content(rec->before));
+			act->after.reset(new Sequencer::Content(rec->after));
+			hs->push(act);
+			lastAction = act;
+		}
+	}
+
 	explicit MinotaurWidget(Minotaur* module) {
 		setModule(module);
 		setPanel(createPanel(asset::plugin(pluginInstance, "res/Minotaur.svg")));
@@ -749,6 +1023,41 @@ struct MinotaurWidget : ModuleWidget {
 		menu->addChild(createMenuItem("Rotate SEQ2 back / snap SEQ2 to SEQ1 (chained)", "", [=]() { m->push(Cmd{Op::RotateReset, 1}); }));
 		menu->addChild(createMenuItem("Clear both sequences", "", [=]() { m->push(Cmd{Op::Clear}); }));
 		menu->addChild(createMenuItem("New random future (reseed)", "", [=]() { m->push(Cmd{Op::Reseed, 0, 0, random::u64()}); }));
+
+		// Workstation (MINOTAUR additions). Every edit here is undoable with Ctrl+Z.
+		menu->addChild(new MenuSeparator);
+		menu->addChild(createCheckMenuItem("Freeze (CORRUPT writes nothing)", "", [=]() { return m->disp.frozen; },
+		                                   [=]() { m->push(Cmd{Op::Freeze, uint8_t(m->disp.frozen ? 0 : 1)}); }));
+		menu->addChild(createSubmenuItem("Edit steps", "", [=](Menu* sm) {
+			for (int b = 0; b < 2; b++)
+				sm->addChild(createSubmenuItem(string::f("SEQ%d (%s row)", b + 1, b == 0 ? "top" : "bottom"), "", [=](Menu* sm2) {
+					for (int i = 0; i < kBankSteps; i++)
+						sm2->addChild(createSubmenuItem(string::f("Step %d", i + 1), stepSummary(m, b, i),
+						                                [=](Menu* sm3) { appendStepMenu(sm3, m, b, i); }));
+				}));
+		}));
+		// One submenu per sequencer, so every entry has a unique path (RackMCP addresses by text).
+		menu->addChild(createSubmenuItem("Mutate", "", [=](Menu* sm) {
+			for (int h = 0; h < 2; h++)
+				sm->addChild(createSubmenuItem(string::f("SEQ%d", h + 1), "what its head plays", [=](Menu* sm2) {
+					sm2->addChild(createMenuItem("Mutate once, gentle", "", [=]() { m->push(Cmd{Op::MutateOnce, uint8_t(h), 0, 400}); }));
+					sm2->addChild(createMenuItem("Mutate once, strong", "", [=]() { m->push(Cmd{Op::MutateOnce, uint8_t(h), 0, 1000}); }));
+					sm2->addChild(createMenuItem("Reverse", "", [=]() { m->push(Cmd{Op::Reverse, uint8_t(h)}); }));
+					sm2->addChild(createMenuItem("Invert voltages", "", [=]() { m->push(Cmd{Op::Invert, uint8_t(h)}); }));
+					sm2->addChild(createMenuItem("Drift voltages (up to ±0.25 V)", "", [=]() { m->push(Cmd{Op::Drift, uint8_t(h), 0, 250}); }));
+				}));
+		}));
+		menu->addChild(createSubmenuItem("Snapshots", "", [=](Menu* sm) {
+			for (int i = 0; i < kSnapshots; i++)
+				sm->addChild(createMenuItem(string::f("Save to slot %d", i + 1), m->disp.snapValid[i] ? "overwrite" : "",
+				                            [=]() { m->push(Cmd{Op::SnapSave, uint8_t(i)}); }));
+			sm->addChild(new MenuSeparator);
+			for (int i = 0; i < kSnapshots; i++)
+				sm->addChild(createMenuItem(string::f("Recall slot %d", i + 1), m->disp.snapValid[i] ? "" : "empty",
+				                            [=]() { m->push(Cmd{Op::SnapRecall, uint8_t(i)}); }, !m->disp.snapValid[i]));
+		}));
+		menu->addChild(createIndexSubmenuItem("Glide time", {"A quarter of a step", "Half a step", "A whole step"},
+		                                      [=]() { return int(m->menu.glideTime); }, [=](int i) { m->menu.glideTime = uint8_t(i); }));
 
 		menu->addChild(new MenuSeparator);
 		static const std::vector<std::string> kSrc = {"Off (nothing computed)", "Internal oscillator", "External (EXT jack)"};

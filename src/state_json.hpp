@@ -29,6 +29,7 @@ struct MenuSettings {
 	bool fmTracks = true, filterHp = false, blendEqualPower = false, limiter = true;
 	ModRange modRange = ModRange::Audio;
 	bool fullCvRange = false; // CV RANGE knob reaches ±5 V instead of ±2 V
+	uint8_t glideTime = 1;    // glide over 1/4, 1/2 or a whole step
 	bool unipolar = false, resetRecallsBuffer = false;
 };
 
@@ -58,6 +59,13 @@ inline void getBool(json_t* o, const char* k, bool& v) {
 	json_t* j = json_object_get(o, k);
 	if (json_is_boolean(j)) v = json_is_true(j);
 }
+template <class T>
+inline void getIntAt(json_t* a, int i, T& v, long lo, long hi) {
+	json_t* j = json_array_get(a, size_t(i));
+	if (!json_is_integer(j)) return;
+	long x = long(json_integer_value(j));
+	if (x >= lo && x <= hi) v = T(x);
+}
 
 inline json_t* bankToJson(const Bank& b) {
 	json_t* o = json_object();
@@ -71,6 +79,18 @@ inline json_t* bankToJson(const Bank& b) {
 	json_object_set_new(o, "gates", json_string(gates));
 	json_object_set_new(o, "cv", cvs);
 	json_object_set_new(o, "length", json_integer(b.length));
+	// [EXT] step extras: probability %, ratchets (digits 1-4), glide bits.
+	json_t* prob = json_array();
+	char rat[kBankSteps + 1], gl[kBankSteps + 1];
+	for (int i = 0; i < kBankSteps; i++) {
+		json_array_append_new(prob, json_integer(b.steps[i].prob));
+		rat[i] = char('0' + (b.steps[i].ratchet < 1 ? 1 : (b.steps[i].ratchet > kMaxRatchet ? kMaxRatchet : b.steps[i].ratchet)));
+		gl[i] = b.steps[i].glide ? '1' : '0';
+	}
+	rat[kBankSteps] = gl[kBankSteps] = 0;
+	json_object_set_new(o, "prob", prob);
+	json_object_set_new(o, "ratchet", json_string(rat));
+	json_object_set_new(o, "glide", json_string(gl));
 	return o;
 }
 inline void bankFromJson(json_t* o, Bank& b) {
@@ -89,6 +109,50 @@ inline void bankFromJson(json_t* o, Bank& b) {
 		}
 	}
 	getInt(o, "length", b.length, 1, kBankSteps);
+	if (json_t* p = json_object_get(o, "prob"); json_is_array(p))
+		for (int i = 0; i < kBankSteps && i < int(json_array_size(p)); i++) getIntAt(p, i, b.steps[i].prob, 0, 100);
+	if (json_t* r = json_object_get(o, "ratchet"); json_is_string(r)) {
+		const char* s = json_string_value(r);
+		for (int i = 0; i < kBankSteps && s[i]; i++)
+			if (s[i] >= '1' && s[i] <= char('0' + kMaxRatchet)) b.steps[i].ratchet = uint8_t(s[i] - '0');
+	}
+	if (json_t* g = json_object_get(o, "glide"); json_is_string(g)) {
+		const char* s = json_string_value(g);
+		for (int i = 0; i < kBankSteps && s[i]; i++) b.steps[i].glide = s[i] == '1';
+	}
+}
+inline json_t* slotToJson(const BufferSlot& b) {
+	json_t* j = json_object();
+	json_t* bb = json_array();
+	for (const Bank& k : b.banks) json_array_append_new(bb, bankToJson(k));
+	json_object_set_new(j, "banks", bb);
+	json_t* wo = json_array();
+	for (uint8_t w : b.writeOffset) json_array_append_new(wo, json_integer(w));
+	json_object_set_new(j, "writeOffset", wo);
+	json_t* br = json_array();
+	for (int8_t r : b.rotation) json_array_append_new(br, json_integer(r));
+	json_object_set_new(j, "rotation", br);
+	json_object_set_new(j, "chainOffset", json_integer(b.chainOffset));
+	json_object_set_new(j, "scale", json_integer(b.scale));
+	json_object_set_new(j, "mode", json_integer(int(b.mode)));
+	return j;
+}
+// A slot is valid only if the file has one for it.
+inline void slotFromJson(json_t* j, BufferSlot& b) {
+	b.valid = false;
+	if (!json_is_object(j)) return;
+	b.valid = true;
+	if (json_t* bb = json_object_get(j, "banks"); json_is_array(bb))
+		for (int i = 0; i < 2 && i < int(json_array_size(bb)); i++) bankFromJson(json_array_get(bb, i), b.banks[i]);
+	if (json_t* wo = json_object_get(j, "writeOffset"); json_is_array(wo))
+		for (int i = 0; i < 2 && i < int(json_array_size(wo)); i++)
+			if (json_is_integer(json_array_get(wo, i))) b.writeOffset[i] = uint8_t(json_integer_value(json_array_get(wo, i)) & 31);
+	if (json_t* br = json_object_get(j, "rotation"); json_is_array(br))
+		for (int i = 0; i < 3 && i < int(json_array_size(br)); i++)
+			if (json_is_integer(json_array_get(br, i))) b.rotation[i] = int8_t(json_integer_value(json_array_get(br, i)) % 32);
+	getInt(j, "chainOffset", b.chainOffset, 0, 31);
+	getInt(j, "scale", b.scale, 0, kScaleCount - 1);
+	getInt(j, "mode", b.mode, 0, 3);
 }
 inline json_t* rngToJson(const Pcg32& r) {
 	json_t* o = json_object();
@@ -137,27 +201,17 @@ inline json_t* seqToJson(const SeqState& s) {
 	json_object_set_new(rng, "cvB", rngToJson(s.cvRng[1]));
 	json_object_set_new(rng, "gateA", rngToJson(s.gateRng[0]));
 	json_object_set_new(rng, "gateB", rngToJson(s.gateRng[1]));
+	json_object_set_new(rng, "probA", rngToJson(s.probRng[0]));
+	json_object_set_new(rng, "probB", rngToJson(s.probRng[1]));
 	json_object_set_new(o, "rng", rng);
+	json_object_set_new(o, "frozen", json_boolean(s.frozen));
 	json_t* ticks = json_array();
 	for (uint64_t t : s.ticks) json_array_append_new(ticks, u64(t));
 	json_object_set_new(o, "ticks", ticks);
-	if (s.buffer.valid) {
-		const BufferSlot& b = s.buffer;
-		json_t* j = json_object();
-		json_t* bb = json_array();
-		for (const Bank& k : b.banks) json_array_append_new(bb, bankToJson(k));
-		json_object_set_new(j, "banks", bb);
-		json_t* wo = json_array();
-		for (uint8_t w : b.writeOffset) json_array_append_new(wo, json_integer(w));
-		json_object_set_new(j, "writeOffset", wo);
-		json_t* br = json_array();
-		for (int8_t r : b.rotation) json_array_append_new(br, json_integer(r));
-		json_object_set_new(j, "rotation", br);
-		json_object_set_new(j, "chainOffset", json_integer(b.chainOffset));
-		json_object_set_new(j, "scale", json_integer(b.scale));
-		json_object_set_new(j, "mode", json_integer(int(b.mode)));
-		json_object_set_new(o, "buffer", j);
-	}
+	if (s.buffer.valid) json_object_set_new(o, "buffer", slotToJson(s.buffer));
+	json_t* snaps = json_array();
+	for (const BufferSlot& b : s.snaps) json_array_append_new(snaps, b.valid ? slotToJson(b) : json_null());
+	json_object_set_new(o, "snapshots", snaps);
 	return o;
 }
 
@@ -197,27 +251,21 @@ inline bool seqFromJson(json_t* o, SeqState& s, std::string* warning = nullptr) 
 			rngFromJson(json_object_get(rng, "cvB"), s.cvRng[1]);
 			rngFromJson(json_object_get(rng, "gateA"), s.gateRng[0]);
 			rngFromJson(json_object_get(rng, "gateB"), s.gateRng[1]);
+			// Patches from before step probability: derive the streams from the file's seed,
+			// so the same file always plays the same future.
+			if (!json_object_get(rng, "probA")) s.probRng[0].seedStream(s.baseSeed, "trigger_probability_A");
+			if (!json_object_get(rng, "probB")) s.probRng[1].seedStream(s.baseSeed, "trigger_probability_B");
+			rngFromJson(json_object_get(rng, "probA"), s.probRng[0]);
+			rngFromJson(json_object_get(rng, "probB"), s.probRng[1]);
 		}
 	}
+	getBool(o, "frozen", s.frozen);
 	if (json_t* t = json_object_get(o, "ticks"); json_is_array(t))
 		for (int i = 0; i < 2 && i < int(json_array_size(t)); i++)
 			if (json_is_string(json_array_get(t, i))) s.ticks[i] = std::strtoull(json_string_value(json_array_get(t, i)), nullptr, 16);
-	s.buffer.valid = false;
-	if (json_t* j = json_object_get(o, "buffer"); json_is_object(j)) {
-		BufferSlot& b = s.buffer;
-		b.valid = true;
-		if (json_t* bb = json_object_get(j, "banks"); json_is_array(bb))
-			for (int i = 0; i < 2 && i < int(json_array_size(bb)); i++) bankFromJson(json_array_get(bb, i), b.banks[i]);
-		if (json_t* wo = json_object_get(j, "writeOffset"); json_is_array(wo))
-			for (int i = 0; i < 2 && i < int(json_array_size(wo)); i++)
-				if (json_is_integer(json_array_get(wo, i))) b.writeOffset[i] = uint8_t(json_integer_value(json_array_get(wo, i)) & 31);
-		if (json_t* br = json_object_get(j, "rotation"); json_is_array(br))
-			for (int i = 0; i < 3 && i < int(json_array_size(br)); i++)
-				if (json_is_integer(json_array_get(br, i))) b.rotation[i] = int8_t(json_integer_value(json_array_get(br, i)) % 32);
-		getInt(j, "chainOffset", b.chainOffset, 0, 31);
-		getInt(j, "scale", b.scale, 0, kScaleCount - 1);
-		getInt(j, "mode", b.mode, 0, 3);
-	}
+	slotFromJson(json_object_get(o, "buffer"), s.buffer);
+	json_t* snaps = json_object_get(o, "snapshots");
+	for (int i = 0; i < kSnapshots; i++) slotFromJson(json_is_array(snaps) ? json_array_get(snaps, size_t(i)) : nullptr, s.snaps[i]);
 	return ok;
 }
 
@@ -234,6 +282,7 @@ inline json_t* menuToJson(const MenuSettings& m) {
 	json_object_set_new(o, "fmTracks", json_boolean(m.fmTracks));
 	json_object_set_new(o, "modRange", json_integer(int(m.modRange)));
 	json_object_set_new(o, "fullCvRange", json_boolean(m.fullCvRange));
+	json_object_set_new(o, "glideTime", json_integer(m.glideTime));
 	json_object_set_new(o, "filterHp", json_boolean(m.filterHp));
 	json_object_set_new(o, "blendEqualPower", json_boolean(m.blendEqualPower));
 	json_object_set_new(o, "limiter", json_boolean(m.limiter));
@@ -263,6 +312,7 @@ inline void menuFromJson(json_t* o, MenuSettings& m) {
 	}
 	getInt(o, "modRange", m.modRange, 0, 2);
 	getBool(o, "fullCvRange", m.fullCvRange);
+	getInt(o, "glideTime", m.glideTime, 0, 2);
 	getBool(o, "filterHp", m.filterHp);
 	getBool(o, "blendEqualPower", m.blendEqualPower);
 	getBool(o, "limiter", m.limiter);

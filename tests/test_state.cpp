@@ -32,7 +32,7 @@ static bool sameMenu(const MenuSettings& a, const MenuSettings& b) {
 	return a.source[0] == b.source[0] && a.source[1] == b.source[1] && a.character == b.character && a.unitSeed == b.unitSeed &&
 	       a.oversample == b.oversample && a.sat == b.sat && a.foldModel == b.foldModel && a.fmTracks == b.fmTracks &&
 	       a.modRange == b.modRange && a.fullCvRange == b.fullCvRange && a.filterHp == b.filterHp && a.blendEqualPower == b.blendEqualPower && a.limiter == b.limiter &&
-	       a.unipolar == b.unipolar && a.resetRecallsBuffer == b.resetRecallsBuffer;
+	       a.unipolar == b.unipolar && a.resetRecallsBuffer == b.resetRecallsBuffer && a.glideTime == b.glideTime;
 }
 
 static bool sameFuture(Sequencer a, Sequencer b, int ticks) {
@@ -61,6 +61,17 @@ int main() {
 	q.s.scale = 12;
 	q.s.rootMidi = 63;
 	q.bufferSave();
+	// M5 state: step extras, a snapshot, FREEZE, the probability streams mid-way.
+	for (int i = 0; i < kBankSteps; i += 3) {
+		Step st = q.s.banks[0].steps[i];
+		st.prob = uint8_t(7 * i);
+		st.ratchet = uint8_t(1 + i % kMaxRatchet);
+		st.glide = (i % 2) == 0;
+		q.setStep(0, i, st);
+	}
+	q.snapshotSave(2);
+	q.snapshotSave(7);
+	q.setFrozen(true);
 	q.setChain(true);
 	q.bitShift(1);
 	q.bitShift(0);
@@ -76,6 +87,7 @@ int main() {
 	m.fullCvRange = m.filterHp = m.blendEqualPower = m.unipolar = m.resetRecallsBuffer = true;
 	m.limiter = false;
 	m.modRange = ModRange::Wide;
+	m.glideTime = 2;
 
 	// SER-001: save -> load -> save is identical, and the loaded state has the same future.
 	json_t* j1 = patchToJson(q.s, m, nullptr);
@@ -97,6 +109,16 @@ int main() {
 			for (int i = 0; i < kBankSteps; i++)
 				same &= a.s.banks[k].steps[i].gate == b.s.banks[k].steps[i].gate && a.s.banks[k].steps[i].cv == b.s.banks[k].steps[i].cv;
 		check(same && b.s.buffer.valid, "SER-001 the BUFFER survives and recalls the same sequence");
+		bool extras = r.s.frozen && r.s.snaps[2].valid && r.s.snaps[7].valid && !r.s.snaps[0].valid;
+		for (int k = 0; k < 2; k++)
+			for (int i = 0; i < kBankSteps; i++) {
+				const Step &x = q.s.banks[k].steps[i], &y = r.s.banks[k].steps[i];
+				extras &= x.prob == y.prob && x.ratchet == y.ratchet && x.glide == y.glide;
+				const Step &sx = q.s.snaps[2].banks[k].steps[i], &sy = r.s.snaps[2].banks[k].steps[i];
+				extras &= sx.gate == sy.gate && sx.cv == sy.cv && sx.prob == sy.prob && sx.ratchet == sy.ratchet;
+			}
+		extras &= r.s.probRng[0].state == q.s.probRng[0].state && r.s.probRng[1].inc == q.s.probRng[1].inc;
+		check(extras, "SER-001 step probability, ratchets, glide, snapshots, FREEZE and the probability streams survive");
 	}
 	json_decref(j2);
 	if (extra) json_decref(extra);

@@ -75,6 +75,7 @@ struct SeqParams {
 	bool resetRecallsBuffer = false; // global setting (p. 46), off by default
 	int midiPulsesPerStep = 6;       // MIDI clock division; the manual's 1-16 values are [MEASURE]
 	float pulseSeconds = 0.001f;
+	float glideFraction = 0.5f;      // [EXT] a glide step slides over this share of the step
 };
 
 struct SeqFrameOut {
@@ -132,15 +133,46 @@ public:
 		bool edge2 = in.clockPatched[1] ? clockIn[1].process(in.clock[1]) : edge1;
 		bool edges[2] = {edge1, edge2};
 		int pulseLen = int(p.pulseSeconds * sampleRate + 0.5);
+		bool fire[2] = {false, false};
 		for (int h = 0; h < 2; h++) {
 			bool flipEdge = flipIn[h].process(in.flip[h]);
 			if (flipEdge) seq.bitFlipEdge(h);
+			HeadTiming& ht = timing[h];
+			if (ht.since < INT64_MAX / 2) ht.since++;
 			out.tick[h] = edges[h] ? seq.tick(h, p.corrupt[h], flipIn[h].high) : TickResult{};
-			if (out.tick[h].trigger) trigOut[h].fire(pulseLen);
+			const TickResult& r = out.tick[h];
+			const float target = seq.outputCv(h, p.range[h], p.unipolar);
+			if (r.ticked) {
+				// The step period: the last interval between this head's edges, or the tempo's
+				// until two edges have been seen. Ratchets and glide are timed against it, and
+				// the next edge cancels whatever is still pending (spec §4.1 item 7).
+				if (ht.seen) ht.period = ht.since;
+				else ht.period = int64_t(sampleRate / (p.tempoHz > 0.01 ? p.tempoHz : 0.01));
+				if (ht.period < 1) ht.period = 1;
+				ht.seen = true;
+				ht.since = 0;
+				ht.ratchets = r.trigger ? r.ratchet : 1;
+				ht.ratchetNext = 1;
+				ht.glideLen = r.glide ? int64_t(double(ht.period) * p.glideFraction) : 0;
+				ht.glideFrom = ht.cvOut;
+				fire[h] = r.trigger;
+			} else if (ht.ratchetNext < ht.ratchets && ht.since >= ht.period * ht.ratchetNext / ht.ratchets) {
+				fire[h] = true; // a ratchet repeat
+				ht.ratchetNext++;
+			}
+			if (fire[h]) {
+				// A repeat must end before the next one starts: at most half the spacing.
+				int64_t spacing = ht.period / (ht.ratchets > 0 ? ht.ratchets : 1);
+				trigOut[h].fire(int(spacing / 2 < pulseLen ? (spacing / 2 > 0 ? spacing / 2 : 1) : pulseLen));
+			}
 			out.trig[h] = trigOut[h].process() ? 5.f : 0.f;
-			out.cv[h] = seq.outputCv(h, p.range[h], p.unipolar);
+			if (ht.glideLen > 0 && ht.since < ht.glideLen)
+				ht.cvOut = ht.glideFrom + (target - ht.glideFrom) * float(double(ht.since) / double(ht.glideLen));
+			else
+				ht.cvOut = target;
+			out.cv[h] = ht.cvOut;
 		}
-		out.egVelocity = egTriggerVelocity(out.tick[0].trigger, out.tick[1].trigger, p.egTrigMix);
+		out.egVelocity = egTriggerVelocity(fire[0], fire[1], p.egTrigMix);
 		if (master) clockOut.fire(pulseLen);
 		out.clockOut = clockOut.process() ? 5.f : 0.f;
 		out.masterTick = master;
@@ -148,6 +180,15 @@ public:
 	}
 
 private:
+	struct HeadTiming {
+		int64_t since = INT64_MAX / 2; // samples since this head's last edge
+		int64_t period = 1;            // the last interval between edges
+		bool seen = false;
+		int ratchets = 1, ratchetNext = 1;
+		int64_t glideLen = 0;
+		float glideFrom = 0.f, cvOut = 0.f;
+	};
+	HeadTiming timing[2];
 	PhaseClock internal;
 	Schmitt clockIn[2], flipIn[2], resetIn;
 	Pulse trigOut[2], clockOut;

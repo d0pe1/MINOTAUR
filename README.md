@@ -24,7 +24,8 @@ being referenced; no Moog code, firmware, circuits or artwork are used.
 | M1 headless sequencer | done: `dsp/include/minotaur/{rng,quantizer,sequencer,clock}.hpp`, 74 checks green |
 | M2 signal graph + CHARACTER | done: `voice.hpp`, `instrument.hpp`, 40 checks green, ~2.5 % of a core |
 | M3 VCV module | done: 52 HP panel, clickable step grid, 50 params / 25 inputs / 15 outputs, saves and reloads exactly; checked in Rack Pro 2.6.6 (sandbox) |
-| M4 engines · M5 workstation · M6 agent/live | open |
+| M5 workstation, first part | done: per-step probability, ratchets, glide; step editor; freeze, mutate, reverse, invert, drift; 8 snapshots; undo. Locks, conditions and scheduled recall are next |
+| M4 engines · M6 agent/live | open |
 
 ![MINOTAUR panel](docs/img/panel.png)
 
@@ -89,6 +90,17 @@ Tools: [tools/tools.md](tools/tools.md).
 - **ORDER** changes crossfade over 15 ms between separate VCW/VCF pairs, so switching never
   clicks, even when it switches again mid-fade.
 - **Transport**: TEMPO, RUN, RESET, ADVANCE, SAVE / RECALL (the buffer), TRIG.
+- **Step editor** (right-click a step, or right-click the module → *Edit steps*): gate,
+  stored voltage, **probability** (white bar under the step), **ratchets** 1–4 (dots on
+  top: the step fires 2–4 times, evenly over its length), **glide** (a slope: the CV slides
+  in over a quarter, half or a whole step, set under *Glide time*). These play in MINOTAUR
+  mode; Classic ignores them and stays the Labyrinth. Probability draws from its own seeded
+  stream, so a patch plays the same way every time and CORRUPT is not affected by it.
+- **Workstation** (right-click): *Freeze* (CORRUPT writes nothing, BIT FLIP still does),
+  *Mutate* per sequencer (mutate once gentle / strong, reverse, invert voltages, drift),
+  *Snapshots* (8 slots saved with the patch, besides the BUFFER). Every step edit, mutation,
+  clear and recall is one **Ctrl+Z** undo step; undo restores the sequence without moving
+  the play heads.
 - **Right-click**: sequencer mode (MINOTAUR / Classic), BIT FLIP jack behaviour, unipolar
   CV, sources (Off / Internal / External), CHARACTER (Clean / Analog / Worn), a new analog
   unit, oversampling, mixer curve, folder model, FM tracking, MOD range, full CV range,

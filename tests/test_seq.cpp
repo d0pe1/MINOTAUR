@@ -651,7 +651,174 @@ static void testStartPattern() {
 	check(differs, "another seed gives another pattern");
 }
 
+// M5: per-step probability, ratchets and glide (MINOTAUR modes only), and the editing /
+// mutation / snapshot operations.
+static void testWorkstation() {
+	std::printf("\n-- M5 workstation --\n");
+	auto allOn = [](Sequencer& q, uint8_t prob, uint8_t rat, bool glide) {
+		for (int k = 0; k < 2; k++)
+			for (int i = 0; i < kBankSteps; i++) {
+				Step st;
+				st.gate = true;
+				st.cv = float(i % 5) - 2.f;
+				st.prob = prob;
+				st.ratchet = rat;
+				st.glide = glide;
+				q.setStep(k, i, st);
+			}
+	};
+	{ // probability
+		auto fired = [&](SeqMode m, uint8_t prob) {
+			Sequencer q(77);
+			q.setMode(m);
+			allOn(q, prob, 1, false);
+			q.setRunning(true);
+			int n = 0;
+			for (int i = 0; i < 4000; i++) n += q.tick(0, 0.f).trigger;
+			return n;
+		};
+		const int p0 = fired(SeqMode::Minotaur16, 0), p100 = fired(SeqMode::Minotaur16, 100), p50 = fired(SeqMode::Minotaur16, 50);
+		check(p0 == 0 && p100 == 4000, "probability 0 % never fires, 100 % always", double(p0), double(p100));
+		check(p50 > 1800 && p50 < 2200, "probability 50 % fires about half the steps", double(p50), 2000.0);
+		check(fired(SeqMode::Reference8, 0) == 4000, "Classic ignores probability: every ON step fires");
+		check(fired(SeqMode::Minotaur16, 50) == p50, "probability is repeatable from the seed");
+
+		// Skips come from their own stream: CORRUPT writes the same with or without them.
+		Sequencer a(5), b(5);
+		a.setMode(SeqMode::Minotaur16);
+		b.setMode(SeqMode::Minotaur16);
+		allOn(a, 100, 1, false);
+		allOn(b, 30, 1, false);
+		a.setRunning(true);
+		b.setRunning(true);
+		for (int i = 0; i < 5000; i++) {
+			a.tick(0, 0.9f);
+			b.tick(0, 0.9f);
+		}
+		bool same = true;
+		for (int i = 0; i < kBankSteps; i++)
+			same &= a.s.banks[0].steps[i].gate == b.s.banks[0].steps[i].gate && a.s.banks[0].steps[i].cv == b.s.banks[0].steps[i].cv;
+		check(same, "skipped steps don't change what CORRUPT writes (separate stream)");
+	}
+	{ // ratchets and glide, through the engine at a steady external clock
+		auto render = [&](SeqMode m, uint8_t rat, bool glide, std::vector<SeqFrameOut>& out) {
+			SeqEngine e(3);
+			e.seq.setMode(m);
+			allOn(e.seq, 100, rat, glide);
+			e.seq.setRunning(true);
+			SeqParams p;
+			p.range[0] = 1.f;
+			p.glideFraction = 0.5f;
+			out = run(e, p, 4800, [](int i, SeqFrameIn& in) {
+				in.clockPatched[0] = true;
+				in.clock[0] = (i % 480) < 10 ? 5.f : 0.f;
+			});
+		};
+		auto edges = [](const std::vector<SeqFrameOut>& o) {
+			int n = 0;
+			// From the second edge on: before two edges the step period is the TEMPO estimate.
+			for (size_t i = 480; i < o.size(); i++) n += o[i].trig[0] > 2.5f && o[i - 1].trig[0] <= 2.5f;
+			return n;
+		};
+		std::vector<SeqFrameOut> o1, o3, oc;
+		render(SeqMode::Minotaur16, 1, false, o1);
+		render(SeqMode::Minotaur16, 3, false, o3);
+		render(SeqMode::Reference8, 3, false, oc);
+		check(edges(o1) == 9 && edges(o3) == 27, "ratchet 3 gives three triggers per step (9 steps after the first)", edges(o1), edges(o3));
+		check(edges(oc) == 9, "Classic ignores ratchets", edges(oc), 9);
+		int egs = 0;
+		for (size_t i = 480; i < o3.size(); i++) egs += o3[i].egVelocity > 0.f;
+		check(egs == 27, "every ratchet also fires the envelopes", egs, 27);
+
+		std::vector<SeqFrameOut> og, on;
+		render(SeqMode::Minotaur16, 1, true, og);
+		render(SeqMode::Minotaur16, 1, false, on);
+		// Steps 1 -> 2 (-1 V -> 0 V): the edge at 960, the slide over 240 samples.
+		const float mid = og[960 + 120].cv[0], end = og[960 + 300].cv[0], jump = on[960 + 1].cv[0];
+		check(mid > -0.9f && mid < -0.1f && std::fabs(end) < 1e-4f && std::fabs(jump) < 1e-4f,
+		      "glide slides into the step over half of it; without glide the CV jumps", mid, end);
+	}
+	{ // editing and mutations
+		Sequencer q(9);
+		q.setMode(SeqMode::Minotaur16);
+		q.setLength(0, 4);
+		for (int i = 0; i < 4; i++) {
+			Step st;
+			st.gate = i != 2;
+			st.cv = float(i);
+			st.prob = uint8_t(10 * i);
+			q.setStep(0, i, st);
+		}
+		Step bad;
+		bad.cv = 99.f;
+		bad.prob = 250;
+		bad.ratchet = 9;
+		q.setStep(1, 0, bad);
+		const Step& b0 = q.s.banks[1].steps[0];
+		check(b0.cv == 5.f && b0.prob == 100 && b0.ratchet == kMaxRatchet, "setStep clamps voltage, probability and ratchets");
+
+		q.reverse(0);
+		const Step* s = q.s.banks[0].steps;
+		check(s[0].cv == 3.f && s[3].cv == 0.f && !s[1].gate && s[0].prob == 30 && s[4].cv == q.s.banks[0].steps[4].cv,
+		      "REVERSE swaps whole steps inside LENGTH only");
+		q.invertCv(0);
+		check(s[0].cv == -3.f && s[1].cv == -2.f, "INVERT flips the voltages' sign");
+		q.driftCv(0, 0.5f);
+		bool bounded = true;
+		const float before[4] = {-3.f, -2.f, -1.f, 0.f};
+		for (int i = 0; i < 4; i++) bounded &= std::fabs(s[i].cv - before[i]) <= 0.5f + 1e-6f;
+		check(bounded, "DRIFT moves each voltage by at most the amount");
+
+		Sequencer m(4);
+		m.setMode(SeqMode::Minotaur16);
+		Sequencer m0 = m;
+		m0.mutateOnce(0, 0.f);
+		check(banksEqual(m0.s, m.s), "MUTATE ONCE at 0 changes nothing");
+		m.mutateOnce(0, 1.f);
+		check(!banksEqual(m.s, m0.s), "MUTATE ONCE at full rewrites steps");
+
+		Sequencer f(6);
+		f.setMode(SeqMode::Minotaur16);
+		allOn(f, 100, 1, false);
+		f.setFrozen(true);
+		f.setRunning(true);
+		SeqState before2 = f.s;
+		for (int i = 0; i < 2000; i++) f.tick(0, 1.f);
+		check(banksEqual(before2, f.s), "FREEZE: CORRUPT at full writes nothing");
+		f.bitFlipButton(0);
+		f.tick(0, 1.f);
+		check(!banksEqual(before2, f.s), "FREEZE still lets BIT FLIP write");
+
+		Sequencer n(8);
+		n.setMode(SeqMode::Minotaur16);
+		n.snapshotSave(3);
+		SeqState saved = n.s;
+		n.clear();
+		n.snapshotRecall(3);
+		n.snapshotRecall(5); // empty: nothing happens
+		check(banksEqual(saved, n.s) && n.s.snaps[3].valid && !n.s.snaps[5].valid, "snapshot slots save and recall; an empty slot does nothing");
+
+		// Undo's unit: content back, playback (heads, RNG, transport) untouched.
+		Sequencer u(10);
+		u.setMode(SeqMode::Minotaur16);
+		u.setRunning(true);
+		const Sequencer::Content c0 = u.content();
+		SeqState pre = u.s;
+		u.reverse(0);
+		u.invertCv(1);
+		u.setFrozen(true);
+		u.snapshotSave(1);
+		for (int i = 0; i < 37; i++) u.tick(0, 0.f);
+		const uint8_t head = u.s.heads[0].pos;
+		const uint64_t rng = u.s.cvRng[0].state;
+		u.setContent(c0);
+		check(banksEqual(pre, u.s) && !u.s.frozen && !u.s.snaps[1].valid && u.s.heads[0].pos == head && u.s.cvRng[0].state == rng,
+		      "content restore (undo) brings back steps, FREEZE and slots, and leaves heads and RNG where they are");
+	}
+}
+
 int main() {
+	testWorkstation();
 	testStartPattern();
 	testSequencer();
 	testMutation();

@@ -21,6 +21,11 @@ behind each check: [LABYRINTH_REFERENCE.md](LABYRINTH_REFERENCE.md).
 | MUT-003 | green (M1) | Max: bit flips 0.4996, CV renewal 0.5002 over 100k eligible steps |
 | MUT-004 | green (M1) | SEQ1's mutations identical whether an analog stream draws or SEQ2 corrupts. Real analog streams arrive in M2/M4 |
 | MUT-005 | green (M1) | Snapshot (state + RNG) replays the same future; BUFFER recall is exact |
+| WS-001 | green (M5) | Step probability: 0 % never, 100 % always, 50 % ≈ half; Classic ignores it; repeatable from the seed; skips come from their own stream (CORRUPT writes the same) |
+| WS-002 | green (M5) | Ratchets: ×3 gives three triggers per step and three envelope hits; Classic ignores them; pending repeats are cancelled by the next clock. Live in Rack over RackMCP: steps ×1/×4/0 %/×1 gave exactly 1.5 triggers per clock |
+| WS-003 | green (M5) | Glide: the CV slides over the set share of the step, without glide it jumps |
+| WS-004 | green (M5) | setStep clamps; REVERSE swaps whole steps inside LENGTH (live: extras move with their steps); INVERT; DRIFT bounded; MUTATE ONCE 0 = no change; FREEZE stops CORRUPT, not BIT FLIP |
+| WS-005 | green (M5) | 8 snapshot slots save / recall (live: recall restored the pre-mutation steps), empty slot does nothing; undo content restores steps, FREEZE and slots without moving heads or RNG. Ctrl+Z in the Rack UI itself: not yet exercised live |
 | QTZ-001 | green (M1) | Range before quantizer; stored CV never overwritten |
 | QTZ-002 | green (M1) | 16 names in manual order; every output is the nearest note of its scale; exact ties go down; NaN → 0 V. Six interval maps are [EXT DEFAULT] (ledger §2.6) |
 | QTZ-003 | green (M1) | Note On transposes the quantized output only while a scale is on |

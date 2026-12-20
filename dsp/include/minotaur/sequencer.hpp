@@ -38,7 +38,15 @@ constexpr int kBankSteps = 16;
 struct Step {
 	bool gate = false;
 	float cv = 0.f; // stored, unattenuated: always in [-5, +5] V
+	// [EXT] Per-step extras, used in MINOTAUR modes only (Classic ignores them, spec §3.2, §9).
+	// They belong to the step: rotation, BUFFER and snapshots carry them, CORRUPT and BIT FLIP
+	// never change them.
+	uint8_t prob = 100;   // % chance an ON step fires
+	uint8_t ratchet = 1;  // 1..4 triggers spread over the step
+	bool glide = false;   // the CV slides into this step instead of jumping
 };
+constexpr int kMaxRatchet = 4;
+constexpr int kSnapshots = 8;
 
 struct Bank {
 	Step steps[kBankSteps];
@@ -56,7 +64,10 @@ struct Head {
 struct TickResult {
 	bool ticked = false;
 	uint8_t play = 0, write = 0;
-	bool trigger = false;     // the play step's gate was ON
+	bool trigger = false;     // the play step fires: gate ON and (MINOTAUR modes) its probability passed
+	bool skipped = false;     // gate ON but the probability said no
+	uint8_t ratchet = 1;      // triggers to spread over this step (1 in Classic)
+	bool glide = false;       // the CV slides into this step (never in Classic)
 	bool flipped = false;     // the write step's gate changed
 	bool cvRenewed = false;   // the write step got a new voltage (flip ON or CORRUPT)
 	bool corruptFlip = false; // CORRUPT asked for the flip (as opposed to button/jack)
@@ -96,8 +107,12 @@ struct SeqState {
 	FlipMode flipMode = FlipMode::LevelAtWrite;
 	uint64_t baseSeed = 0;
 	Pcg32 cvRng[2], gateRng[2];
+	Pcg32 probRng[2]; // [EXT] step probability: one draw per tick, whatever the step holds
+	bool frozen = false; // [EXT] FREEZE: CORRUPT writes nothing (its draws are still taken);
+	                     // BIT FLIP, being deliberate, still works
 	uint64_t ticks[2] = {0, 0};
 	BufferSlot buffer;
+	BufferSlot snaps[kSnapshots]; // [EXT] snapshot slots
 };
 static_assert(std::is_trivially_copyable<SeqState>::value, "snapshots are plain copies");
 
@@ -114,6 +129,8 @@ public:
 		s.cvRng[1].seedStream(seed, "corrupt_cv_B");
 		s.gateRng[0].seedStream(seed, "corrupt_gate_A");
 		s.gateRng[1].seedStream(seed, "corrupt_gate_B");
+		s.probRng[0].seedStream(seed, "trigger_probability_A");
+		s.probRng[1].seedStream(seed, "trigger_probability_B");
 	}
 
 	// ---- addressing -------------------------------------------------------------------
@@ -155,7 +172,7 @@ public:
 		float ug = s.gateRng[h].uniform(), uc = s.gateRng[h].uniform();
 		bool req = hd.flipPending || (s.flipMode == FlipMode::LevelAtWrite && flipHigh);
 		hd.flipPending = false;
-		r.corruptFlip = ug < corruptGateProb(corrupt);
+		r.corruptFlip = !s.frozen && ug < corruptGateProb(corrupt);
 		if (req || r.corruptFlip) {
 			ws.gate = !ws.gate;
 			r.flipped = true;
@@ -163,7 +180,7 @@ public:
 				ws.cv = s.cvRng[h].voltage();
 				r.cvRenewed = true;
 			}
-		} else if (ws.gate && uc < corruptCvProb(corrupt)) {
+		} else if (!s.frozen && ws.gate && uc < corruptCvProb(corrupt)) {
 			ws.cv = s.cvRng[h].voltage();
 			r.cvRenewed = true;
 		}
@@ -172,7 +189,17 @@ public:
 		r.ticked = true;
 		r.play = uint8_t(pos);
 		r.write = uint8_t(w);
-		r.trigger = stepAt(h, pos).gate;
+		const Step& ps = stepAt(h, pos);
+		const float up = s.probRng[h].uniform(); // drawn every tick: the stream never depends on the data
+		r.trigger = ps.gate;
+		if (!isReference(s.mode)) {
+			if (ps.gate && up * 100.f >= float(ps.prob)) {
+				r.trigger = false;
+				r.skipped = true;
+			}
+			r.ratchet = uint8_t(ps.ratchet < 1 ? 1 : (ps.ratchet > kMaxRatchet ? kMaxRatchet : ps.ratchet));
+			r.glide = ps.glide;
+		}
 		s.ticks[h]++;
 		return r;
 	}
@@ -300,8 +327,108 @@ public:
 	}
 
 	// BUFFER (p. 17, 35; ledger C4: stored CVs and rotation are kept too).
-	void bufferSave() {
-		BufferSlot& b = s.buffer;
+	void bufferSave() { saveSlot(s.buffer); }
+	// Immediate; heads stay where they are (wrapped into the recalled lengths).
+	void bufferRecall() { recallSlot(s.buffer); }
+	// [EXT] Snapshot slots: the same content as BUFFER, kept with the patch.
+	void snapshotSave(int i) {
+		if (i >= 0 && i < kSnapshots) saveSlot(s.snaps[i]);
+	}
+	void snapshotRecall(int i) {
+		if (i >= 0 && i < kSnapshots) recallSlot(s.snaps[i]);
+	}
+
+	// ---- [EXT] step editing and mutations (UI thread, between samples) --------------------
+	// Writes one stored step as given, clamped to its valid ranges.
+	void setStep(int bank, int i, const Step& v) {
+		if (bank < 0 || bank > 1 || i < 0 || i >= kBankSteps) return;
+		Step& st = s.banks[bank].steps[i];
+		st.gate = v.gate;
+		st.cv = v.cv != v.cv ? 0.f : (v.cv < -5.f ? -5.f : (v.cv > 5.f ? 5.f : v.cv));
+		st.prob = uint8_t(v.prob > 100 ? 100 : v.prob);
+		st.ratchet = uint8_t(v.ratchet < 1 ? 1 : (v.ratchet > kMaxRatchet ? kMaxRatchet : v.ratchet));
+		st.glide = v.glide;
+	}
+	// Each works on what head h plays: its bank inside LENGTH, or the whole chain when chained.
+	void reverse(int h) {
+		const int len = activeLen(h);
+		for (int i = 0, j = len - 1; i < j; i++, j--) {
+			Step t = stepAt(h, i);
+			stepAt(h, i) = stepAt(h, j);
+			stepAt(h, j) = t;
+		}
+	}
+	void invertCv(int h) {
+		for (int i = 0; i < activeLen(h); i++) stepAt(h, i).cv = -stepAt(h, i).cv;
+	}
+	// Every stored voltage moves by up to ±amount V (bounded to ±5 V), from head h's CV stream.
+	void driftCv(int h, float amount) {
+		for (int i = 0; i < activeLen(h); i++) {
+			Step& st = stepAt(h, i);
+			float v = st.cv + amount * s.cvRng[h].voltage() / 5.f;
+			st.cv = v < -5.f ? -5.f : (v > 5.f ? 5.f : v);
+		}
+	}
+	// One CORRUPT pass over every step at strength `c` (the knob's curve), from head h's
+	// streams: what `len` clock edges would write, at once and without moving the heads.
+	void mutateOnce(int h, float c) {
+		for (int i = 0; i < activeLen(h); i++) {
+			Step& st = stepAt(h, i);
+			const float ug = s.gateRng[h].uniform(), uc = s.gateRng[h].uniform();
+			if (ug < corruptGateProb(c)) {
+				st.gate = !st.gate;
+				if (st.gate) st.cv = s.cvRng[h].voltage();
+			} else if (st.gate && uc < corruptCvProb(c)) {
+				st.cv = s.cvRng[h].voltage();
+			}
+		}
+	}
+	void setFrozen(bool f) { s.frozen = f; }
+
+	// What an edit can change, for undo: the stored music and slots, not the heads, the RNG
+	// or the transport, so an undo restores the sequence without rewinding playback.
+	struct Content {
+		Bank banks[2];
+		BufferSlot buffer;
+		BufferSlot snaps[kSnapshots];
+		uint8_t writeOffset[2] = {0, 0};
+		int8_t rotation[3] = {0, 0, 0};
+		uint8_t chainOffset = 0, scale = kScaleMajor;
+		bool frozen = false;
+	};
+	Content content() const {
+		Content c;
+		for (int i = 0; i < 2; i++) {
+			c.banks[i] = s.banks[i];
+			c.writeOffset[i] = s.heads[i].writeOffset;
+		}
+		c.buffer = s.buffer;
+		for (int i = 0; i < kSnapshots; i++) c.snaps[i] = s.snaps[i];
+		for (int i = 0; i < 3; i++) c.rotation[i] = s.rotation[i];
+		c.chainOffset = s.chainOffset;
+		c.scale = s.scale;
+		c.frozen = s.frozen;
+		return c;
+	}
+	void setContent(const Content& c) {
+		for (int i = 0; i < 2; i++) {
+			s.banks[i] = c.banks[i];
+			s.heads[i].writeOffset = c.writeOffset[i];
+		}
+		s.buffer = c.buffer;
+		for (int i = 0; i < kSnapshots; i++) s.snaps[i] = c.snaps[i];
+		for (int i = 0; i < 3; i++) s.rotation[i] = c.rotation[i];
+		s.chainOffset = c.chainOffset;
+		s.scale = uint8_t(c.scale < kScaleCount ? c.scale : 0);
+		s.frozen = c.frozen;
+		for (int h = 0; h < 2; h++) {
+			s.heads[h].pos = uint8_t(s.heads[h].pos % activeLen(h));
+			s.heads[h].writeOffset = uint8_t(s.heads[h].writeOffset % activeLen(h));
+		}
+	}
+
+private:
+	void saveSlot(BufferSlot& b) {
 		b.valid = true;
 		for (int i = 0; i < 2; i++) {
 			b.banks[i] = s.banks[i];
@@ -312,9 +439,7 @@ public:
 		b.scale = s.scale;
 		b.mode = s.mode;
 	}
-	// Immediate; heads stay where they are (wrapped into the recalled lengths).
-	void bufferRecall() {
-		const BufferSlot& b = s.buffer;
+	void recallSlot(const BufferSlot& b) {
 		if (!b.valid) return;
 		for (int i = 0; i < 2; i++) {
 			s.banks[i] = b.banks[i];
@@ -329,6 +454,8 @@ public:
 			s.heads[h].writeOffset = uint8_t(s.heads[h].writeOffset % activeLen(h));
 		}
 	}
+
+public:
 	// A starting pattern, so a new module plays at once: each step gets a gate with probability
 	// `density` and a fresh voltage (on or off, so a later flip ON has one). Uses its own stream;
 	// the CORRUPT streams (the future) are untouched. A MINOTAUR addition: the hardware keeps
