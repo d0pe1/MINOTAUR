@@ -23,8 +23,36 @@ constexpr float kC4 = 261.6256f;
 
 // Saved as integers: append only. Internal = the Labyrinth-style source (slot 1 sine, slot 2
 // triangle). Va = a virtual-analog oscillator with a selectable wave (M4a).
-enum class SourceKind : uint8_t { Off = 0, Internal = 1, External = 2, Va = 3 };
-constexpr int kSourceKinds = 4;
+enum class SourceKind : uint8_t { Off = 0, Internal = 1, External = 2, Va = 3, Fm = 4 };
+constexpr int kSourceKinds = 5;
+
+// ---- FM engine (M4b): 4 sine operators A..D per slot, phase-modulated (DX-style) --------
+// Algorithms have stable IDs (saved): operator graph, which ops are heard, which op takes the
+// feedback (through a one-sample delay, spec §7.2).
+struct FmAlgo {
+	const char* name;
+	uint8_t mods[4]; // bit j set in mods[i]: operator j modulates operator i
+	uint8_t carriers, used;
+	int8_t feedbackOp; // -1: none
+};
+constexpr FmAlgo kFmAlgos[] = {
+    {"B > A", {0x2, 0, 0, 0}, 0x1, 0x3, 1},
+    {"C > B > A", {0x2, 0x4, 0, 0}, 0x1, 0x7, 2},
+    {"D > C > B > A", {0x2, 0x4, 0x8, 0}, 0x1, 0xF, 3},
+    {"B > A  +  D > C", {0x2, 0, 0x8, 0}, 0x5, 0xF, 3},
+    {"B + C + D > A", {0xE, 0, 0, 0}, 0x1, 0xF, 3},
+    {"A + B + C + D (additive)", {0, 0, 0, 0}, 0xF, 0xF, -1},
+};
+constexpr int kFmAlgoCount = int(sizeof(kFmAlgos) / sizeof(kFmAlgos[0]));
+constexpr float kFmRatios[] = {0.5f, 1.f, 1.5f, 2.f, 2.5f, 3.f, 3.5f, 4.f, 5.f, 6.f, 7.f, 9.f};
+constexpr int kFmRatioCount = int(sizeof(kFmRatios) / sizeof(kFmRatios[0]));
+struct FmParams {
+	uint8_t algo = 0;
+	uint8_t ratio[4] = {1, 1, 3, 1};           // index into kFmRatios: A 1, B 1, C 2, D 1
+	float level[4] = {1.f, 0.4f, 0.3f, 0.2f};  // carrier: loudness; modulator: index (squared, up to 8 rad)
+	float decay[4] = {1.f, 0.55f, 0.45f, 0.4f}; // 0..1 like the EGs (10 ms .. 8 s); 1 = held
+	float feedback = 0.f;                      // 0..1
+};
 // VA waves. Saw and pulse are band-limited with PolyBLEP; the triangle is continuous.
 enum class VaWave : uint8_t { Sine = 0, Triangle = 1, Saw = 2, Pulse = 3 };
 
@@ -100,6 +128,7 @@ struct VoiceParams {
 	SourceKind source[2] = {SourceKind::Internal, SourceKind::Internal};
 	VaWave vaWave[2] = {VaWave::Saw, VaWave::Pulse}; // [EXT] the wave of a VA slot
 	float vaPw[2] = {0.5f, 0.5f};                   // [EXT] its pulse width, 0.05 .. 0.95
+	FmParams fm[2];                                 // [EXT] an FM slot's operators
 	float vcoFreq = 0.5f;              // vcoKnobHz(): 6.875 Hz .. 1760 Hz, noon 110 Hz
 	float modFreq = 0.5f;               // modKnobHz(modRange)
 	ModRange modRange = ModRange::Audio; // [EXT]
@@ -291,11 +320,21 @@ public:
 
 		const bool int1 = P.source[0] == SourceKind::Internal, int2 = P.source[1] == SourceKind::Internal;
 		const bool va1 = P.source[0] == SourceKind::Va, va2 = P.source[1] == SourceKind::Va;
+		const bool fm1 = P.source[0] == SourceKind::Fm, fm2 = P.source[1] == SourceKind::Fm;
+		// FM operator envelopes: per-(oversampled-)sample decay factors, restarted with EG1.
+		const bool fmTrig = in.eg1Trig > 0.f;
+		for (int s = 0; s < 2; s++) {
+			if (!(s == 0 ? fm1 : fm2)) continue;
+			for (int i = 0; i < 4; i++) {
+				const float d = P.fm[s].decay[i];
+				fmCoef[s][i] = d >= 0.999f ? 1.f : std::exp(-6.9078f / (egSeconds(d) * sampleRate * float(os)));
+			}
+		}
 		const float pw1 = P.vaPw[0] < 0.05f ? 0.05f : (P.vaPw[0] > 0.95f ? 0.95f : P.vaPw[0]);
 		const float pw2 = P.vaPw[1] < 0.05f ? 0.05f : (P.vaPw[1] > 0.95f ? 0.95f : P.vaPw[1]);
 		const float fmD = clamp01(P.fmAmt);
 		// FM needs a phase-accumulating carrier: an external or silent slot 1 can't take it.
-		o.fmApplicable = fmD <= 0.f || int1 || va1;
+		o.fmApplicable = fmD <= 0.f || int1 || va1 || P.source[0] == SourceKind::Fm;
 		const float dev = fmD * fmD * (P.fmTracks ? 4.f * f1 : 2000.f); // Hz per unit of MOD
 		const bool syncEdge = syncSchmitt(in.syncGate);
 
@@ -348,7 +387,12 @@ public:
 		for (int k = 0; k < os; k++) {
 			// MOD VCO (slot 2): triangle, hard-synced by M VCO SYNC.
 			float s2 = 0.f;
-			if (int2 || va2) {
+			if (fm2) {
+				if (syncEdge && k == 0) fmS[1].sync();
+				s2 = fmSample(fmS[1], P.fm[1], double(f2 * dto), fmCoef[1], fmTrig && k == 0);
+				if (amt > 0.f) s2 = an.vco(1, s2, amt, slewA);
+				o.sourceSamples = ++sourceCount;
+			} else if (int2 || va2) {
 				if (syncEdge && k == 0) ph2 = 0.0;
 				const double d2 = double(f2 * dto), a2 = ph2;
 				ph2 += d2;
@@ -362,7 +406,12 @@ public:
 			}
 			// VCO (slot 1): sine with thru-zero FM, the phase increment may run backwards.
 			float s1 = 0.f;
-			if (int1 || va1) {
+			if (fm1) {
+				// Thru-zero FM from MOD reaches every operator, scaled by its ratio.
+				s1 = fmSample(fmS[0], P.fm[0], double((f1 + dev * s2) * dto), fmCoef[0], fmTrig && k == 0);
+				if (amt > 0.f) s1 = an.vco(0, s1, amt, slewA);
+				o.sourceSamples = ++sourceCount;
+			} else if (int1 || va1) {
 				const double d1 = double((f1 + dev * s2) * dto), a1 = ph1;
 				ph1 += d1;
 				ph1 -= std::floor(ph1);
@@ -459,6 +508,50 @@ public:
 
 private:
 	double ph1 = 0.0, ph2 = 0.0;
+
+	// FM engine state per slot.
+	struct FmState {
+		double ph[4] = {0.0, 0.0, 0.0, 0.0};
+		float env[4] = {1.f, 1.f, 1.f, 1.f};
+		float last[4] = {0.f, 0.f, 0.f, 0.f}; // the one-sample feedback memory
+		void sync() {
+			for (double& p : ph) p = 0.0;
+		}
+	};
+	FmState fmS[2];
+	float fmCoef[2][4] = {{1.f, 1.f, 1.f, 1.f}, {1.f, 1.f, 1.f, 1.f}};
+	// One FM sample: operators computed D..A, so a modulator (always a higher letter in every
+	// algorithm) is ready before what it modulates. inc = phase step at ratio 1 (may be < 0).
+	static float fmSample(FmState& st, const FmParams& p, double inc, const float* coef, bool trig) {
+		const FmAlgo& a = kFmAlgos[p.algo < kFmAlgoCount ? p.algo : 0];
+		const float fb = clamp01(p.feedback) * 1.5f;
+		float out[4] = {0.f, 0.f, 0.f, 0.f}, sum = 0.f;
+		int carriers = 0;
+		for (int i = 3; i >= 0; i--) {
+			if (!((a.used >> i) & 1)) continue;
+			// Held (decay at 100 %) means no envelope at all: full level whether or not a step
+			// has restarted it, not "frozen wherever it had decayed to".
+			if (trig || coef[i] >= 1.f) st.env[i] = 1.f;
+			const float r = kFmRatios[p.ratio[i] < kFmRatioCount ? p.ratio[i] : 1];
+			st.ph[i] += inc * double(r);
+			st.ph[i] -= std::floor(st.ph[i]);
+			float pm = 0.f;
+			for (int j = i + 1; j < 4; j++)
+				if ((a.mods[i] >> j) & 1) pm += out[j];
+			if (i == a.feedbackOp) pm += fb * st.last[i];
+			const float s = std::sin(6.2831853f * float(st.ph[i]) + pm);
+			st.last[i] = s;
+			const float lv = clamp01(p.level[i]) * st.env[i];
+			st.env[i] *= coef[i];
+			if ((a.carriers >> i) & 1) {
+				sum += s * lv;
+				carriers++;
+			} else {
+				out[i] = s * 8.f * lv * lv; // modulation index in radians
+			}
+		}
+		return carriers ? sum / float(carriers) : 0.f;
+	}
 	uint64_t sourceCount = 0;
 	DecayEg eg1, eg2;
 	WhiteNoise noise;

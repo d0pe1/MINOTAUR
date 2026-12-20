@@ -28,12 +28,18 @@ static std::string dump(json_t* j) {
 	return r;
 }
 
+static bool sameFm(const FmParams& a, const FmParams& b) {
+	bool s = a.algo == b.algo && a.feedback == b.feedback;
+	for (int i = 0; i < 4; i++) s &= a.ratio[i] == b.ratio[i] && a.level[i] == b.level[i] && a.decay[i] == b.decay[i];
+	return s;
+}
 static bool sameMenu(const MenuSettings& a, const MenuSettings& b) {
 	return a.source[0] == b.source[0] && a.source[1] == b.source[1] && a.character == b.character && a.unitSeed == b.unitSeed &&
 	       a.oversample == b.oversample && a.sat == b.sat && a.foldModel == b.foldModel && a.fmTracks == b.fmTracks &&
 	       a.modRange == b.modRange && a.fullCvRange == b.fullCvRange && a.filterHp == b.filterHp && a.blendEqualPower == b.blendEqualPower && a.limiter == b.limiter &&
 	       a.unipolar == b.unipolar && a.resetRecallsBuffer == b.resetRecallsBuffer && a.glideTime == b.glideTime &&
-	       a.vaWave[0] == b.vaWave[0] && a.vaWave[1] == b.vaWave[1] && a.vaPw[0] == b.vaPw[0] && a.vaPw[1] == b.vaPw[1];
+	       a.vaWave[0] == b.vaWave[0] && a.vaWave[1] == b.vaWave[1] && a.vaPw[0] == b.vaPw[0] && a.vaPw[1] == b.vaPw[1] &&
+	       sameFm(a.fm[0], b.fm[0]) && sameFm(a.fm[1], b.fm[1]);
 }
 
 static bool sameFuture(Sequencer a, Sequencer b, int ticks) {
@@ -102,6 +108,11 @@ int main() {
 	m.source[1] = SourceKind::Va;
 	m.vaWave[0] = VaWave::Triangle;
 	m.vaPw[1] = 0.25f;
+	m.fm[1].algo = 4;
+	m.fm[1].ratio[2] = 9;
+	m.fm[1].level[3] = 0.875f;
+	m.fm[1].decay[1] = 0.125f;
+	m.fm[1].feedback = 0.625f;
 
 	// SER-001: save -> load -> save is identical, and the loaded state has the same future.
 	json_t* j1 = patchToJson(q.s, m, nullptr);

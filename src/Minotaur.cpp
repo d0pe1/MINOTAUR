@@ -888,28 +888,51 @@ struct DynLabel : PanelLabel {
 
 } // namespace
 
-// A VA slot's pulse width (a plain setting, read by the audio thread per sample).
-struct PulseWidthQuantity : Quantity {
-	float* pw = nullptr;
-	void setValue(float x) override { *pw = clamp(x, 0.05f, 0.95f); }
-	float getValue() override { return *pw; }
-	float getMinValue() override { return 0.05f; }
-	float getMaxValue() override { return 0.95f; }
-	float getDefaultValue() override { return 0.5f; }
-	std::string getLabel() override { return "Pulse width"; }
+// A float right-click setting as a slider (read by the audio thread per sample), shown in %.
+struct SettingQuantity : Quantity {
+	float* v = nullptr;
+	float lo = 0.f, hi = 1.f, def = 0.5f;
+	std::string label;
+	void setValue(float x) override { *v = clamp(x, lo, hi); }
+	float getValue() override { return *v; }
+	float getMinValue() override { return lo; }
+	float getMaxValue() override { return hi; }
+	float getDefaultValue() override { return def; }
+	std::string getLabel() override { return label; }
 	std::string getUnit() override { return " %"; }
-	float getDisplayValue() override { return *pw * 100.f; }
-	void setDisplayValue(float v) override { setValue(v / 100.f); }
+	float getDisplayValue() override { return *v * 100.f; }
+	void setDisplayValue(float x) override { setValue(x / 100.f); }
 };
-struct PulseWidthSlider : ui::Slider {
-	explicit PulseWidthSlider(float* pw) {
-		auto* q = new PulseWidthQuantity;
-		q->pw = pw;
+struct SettingSlider : ui::Slider {
+	SettingSlider(float* v, const std::string& label, float lo, float hi, float def) {
+		auto* q = new SettingQuantity;
+		q->v = v;
+		q->label = label;
+		q->lo = lo;
+		q->hi = hi;
+		q->def = def;
 		quantity = q;
-		box.size.x = 200.f;
+		box.size.x = 220.f;
 	}
-	~PulseWidthSlider() override { delete quantity; }
+	~SettingSlider() override { delete quantity; }
 };
+
+// An FM slot's settings: algorithm, feedback, and per operator ratio, level and decay.
+void appendFmMenu(Menu* sm, FmParams& f) {
+	std::vector<std::string> algos, ratios;
+	for (int i = 0; i < kFmAlgoCount; i++) algos.push_back(kFmAlgos[i].name);
+	for (int i = 0; i < kFmRatioCount; i++) ratios.push_back(string::f("x%g", kFmRatios[i]));
+	FmParams* p = &f;
+	sm->addChild(createIndexSubmenuItem("Algorithm", algos, [=]() { return int(p->algo); }, [=](int i) { p->algo = uint8_t(i); }));
+	sm->addChild(new SettingSlider(&p->feedback, "Feedback (top operator)", 0.f, 1.f, 0.f));
+	static const char* kOps[4] = {"A", "B", "C", "D"};
+	for (int o = 0; o < 4; o++)
+		sm->addChild(createSubmenuItem(string::f("Operator %s", kOps[o]), "", [=](Menu* om) {
+			om->addChild(createIndexSubmenuItem("Ratio", ratios, [=]() { return int(p->ratio[o]); }, [=](int i) { p->ratio[o] = uint8_t(i); }));
+			om->addChild(new SettingSlider(&p->level[o], "Level (carrier) / index (modulator)", 0.f, 1.f, 0.5f));
+			om->addChild(new SettingSlider(&p->decay[o], "Decay (100 % = held)", 0.f, 1.f, 0.5f));
+		}));
+}
 
 // One edit in Rack's undo history: the sequence content before and after it.
 struct ContentAction : history::ModuleAction {
@@ -1185,9 +1208,9 @@ struct MinotaurWidget : ModuleWidget {
 		menu->addChild(new MenuSeparator);
 		// Index = SourceKind value (saved as such): keep the order.
 		static const std::vector<std::string> kSrc1 = {"Off (nothing computed)", "Internal oscillator (sine)", "External (EXT jack)",
-		                                               "VA oscillator (wave below)"};
+		                                               "VA oscillator (wave below)", "FM, 4 operators (below)"};
 		static const std::vector<std::string> kSrc2 = {"Off (nothing computed)", "Internal oscillator (triangle)", "External (EXT jack)",
-		                                               "VA oscillator (wave below)"};
+		                                               "VA oscillator (wave below)", "FM, 4 operators (below)"};
 		static const std::vector<std::string> kWaves = {"Sine", "Triangle", "Saw", "Pulse"};
 		for (int s = 0; s < 2; s++) {
 			menu->addChild(createIndexSubmenuItem(s == 0 ? "Source 1 (VCO)" : "Source 2 (MOD)", s == 0 ? kSrc1 : kSrc2,
@@ -1196,8 +1219,10 @@ struct MinotaurWidget : ModuleWidget {
 			                                 [=](Menu* sm) {
 				                                 sm->addChild(createIndexSubmenuItem("Wave", kWaves, [=]() { return int(m->menu.vaWave[s]); },
 				                                                                     [=](int i) { m->menu.vaWave[s] = VaWave(i); }));
-				                                 sm->addChild(new PulseWidthSlider(&m->menu.vaPw[s]));
+				                                 sm->addChild(new SettingSlider(&m->menu.vaPw[s], "Pulse width", 0.05f, 0.95f, 0.5f));
 			                                 }));
+			menu->addChild(createSubmenuItem(string::f("Source %d FM", s + 1), m->menu.source[s] == SourceKind::Fm ? "" : "not selected",
+			                                 [=](Menu* sm) { appendFmMenu(sm, m->menu.fm[s]); }));
 		}
 		menu->addChild(createIndexSubmenuItem("Character", {"Clean (exact)", "Analog", "Worn"}, [=]() { return int(m->menu.character); },
 		                                      [=](int i) { m->menu.character = Character(i); }));

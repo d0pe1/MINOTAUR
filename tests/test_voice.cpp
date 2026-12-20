@@ -506,7 +506,82 @@ static void testVa() {
 	      maxAbs(fm, &VoiceOut::vco), double(fm.back().fmApplicable));
 }
 
+// M4b: the FM source.
+static void testFm() {
+	std::printf("\n-- FM source --\n");
+	VoiceParams P;
+	P.oversample = 1;
+	P.vcoFreq = 0.45f;
+	auto vco = [](const std::vector<VoiceOut>& o, int from = 0) {
+		std::vector<double> x;
+		for (size_t i = size_t(from); i < o.size(); i++) x.push_back(o[i].vco);
+		return x;
+	};
+	VoiceParams S = P;
+	S.source[0] = SourceKind::Va;
+	S.vaWave[0] = VaWave::Sine;
+	VoiceParams F = P;
+	F.source[0] = SourceKind::Fm;
+	F.fm[0].algo = 0;
+	F.fm[0].level[0] = 1.f;
+	F.fm[0].level[1] = 0.f;
+	F.fm[0].decay[0] = F.fm[0].decay[1] = 1.f;
+	auto a = render(S, 4800), b = render(F, 4800);
+	double d = 0;
+	for (int i = 0; i < 4800; i++) d = std::fmax(d, std::fabs(a[i].vco - b[i].vco));
+	check(d < 1e-3, "FM with the modulator at 0 is a plain sine", d, 1e-3);
+
+	const double f = 6.875 * std::exp2(8.0 * double(P.vcoFreq));
+	auto h3 = [&](float index) {
+		VoiceParams G = F;
+		G.fm[0].level[1] = index;
+		auto x = vco(render(G, 24000));
+		return tone(x, 3.0 * f, SR) / tone(x, f, SR);
+	};
+	check(h3(0.6f) > 5.0 * h3(0.2f) && h3(0.2f) > 1e-4, "more modulation index, more harmonics (3rd: index 0.6 vs 0.2)", h3(0.6f), h3(0.2f));
+
+	// A short modulator decay, restarted by EG1: bright at the hit, darker a moment later.
+	VoiceParams G = F;
+	G.fm[0].level[1] = 0.7f;
+	G.fm[0].decay[1] = 0.2f; // ~38 ms to -60 dB
+	auto hit = render(G, 24000, [](int i, VoiceIn& in) { in.eg1Trig = i == 0 ? 1.f : 0.f; });
+	const std::vector<double> all = vco(hit);
+	// Whole periods in both windows, or the fundamental leaks into the 3rd-harmonic bin.
+	const int per = int(SR / f * 4.0 + 0.5), late0 = 12000;
+	const std::vector<double> early(all.begin(), all.begin() + per), late(all.begin() + late0, all.begin() + late0 + per);
+	const double eB = tone(early, 3.0 * f, SR) / tone(early, f, SR), lB = tone(late, 3.0 * f, SR) / tone(late, f, SR);
+	check(eB > 10.0 * lB, "operator decay: the modulator dies away after a step (3rd harmonic, first 4 periods vs 4 periods from 250 ms)", eB, lB);
+	{ // Found live: an operator that had decayed, then set to held, stayed silent until a step.
+		Voice v;
+		render(v, G, 24000); // no trigger: the modulator decays away
+		VoiceParams H = G;
+		H.fm[0].decay[1] = 1.f;
+		const auto x = vco(render(v, H, per));
+		check(tone(x, 3.0 * f, SR) / tone(x, f, SR) > 0.01, "held operator plays at full level without waiting for a step",
+		      tone(x, 3.0 * f, SR) / tone(x, f, SR), 0.01);
+	}
+
+	bool ok = true;
+	double peak = 0;
+	for (int algo = 0; algo < kFmAlgoCount; algo++) {
+		VoiceParams H = P;
+		H.source[0] = SourceKind::Fm;
+		H.fm[0].algo = uint8_t(algo);
+		H.fm[0].feedback = 1.f;
+		for (int i = 0; i < 4; i++) {
+			H.fm[0].level[i] = 1.f;
+			H.fm[0].decay[i] = 1.f;
+		}
+		H.fmAmt = 0.6f;
+		auto o = render(H, 9600);
+		ok &= allFinite(o);
+		peak = std::fmax(peak, maxAbs(o, &VoiceOut::vco));
+	}
+	check(ok && peak <= 5.0001, "every algorithm at full index, full feedback and thru-zero FM: finite, within ±5 V", peak, 5.0);
+}
+
 int main() {
+	testFm();
 	testVa();
 	testKnobMaps();
 	testGraph();

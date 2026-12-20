@@ -33,6 +33,7 @@ struct MenuSettings {
 	uint8_t recallAt = 0;     // snapshot recall: now, next step, next bar (a RecallAt)
 	VaWave vaWave[2] = {VaWave::Saw, VaWave::Pulse}; // the wave of a VA source slot
 	float vaPw[2] = {0.5f, 0.5f};                   // its pulse width
+	FmParams fm[2];                                 // an FM source slot's operators
 	bool unipolar = false, resetRecallsBuffer = false;
 };
 
@@ -330,6 +331,23 @@ inline json_t* menuToJson(const MenuSettings& m) {
 	json_object_set_new(o, "recallAt", json_integer(m.recallAt));
 	json_object_set_new(o, "vaWave", json_pack("[i,i]", int(m.vaWave[0]), int(m.vaWave[1])));
 	json_object_set_new(o, "vaPw", json_pack("[f,f]", double(m.vaPw[0]), double(m.vaPw[1])));
+	json_t* fm = json_array();
+	for (const FmParams& f : m.fm) {
+		json_t* j = json_object();
+		json_object_set_new(j, "algo", json_integer(f.algo));
+		json_t *r = json_array(), *l = json_array(), *d = json_array();
+		for (int i = 0; i < 4; i++) {
+			json_array_append_new(r, json_integer(f.ratio[i]));
+			json_array_append_new(l, json_real(f.level[i]));
+			json_array_append_new(d, json_real(f.decay[i]));
+		}
+		json_object_set_new(j, "ratio", r);
+		json_object_set_new(j, "level", l);
+		json_object_set_new(j, "decay", d);
+		json_object_set_new(j, "feedback", json_real(f.feedback));
+		json_array_append_new(fm, j);
+	}
+	json_object_set_new(o, "fm", fm);
 	json_object_set_new(o, "filterHp", json_boolean(m.filterHp));
 	json_object_set_new(o, "blendEqualPower", json_boolean(m.blendEqualPower));
 	json_object_set_new(o, "limiter", json_boolean(m.limiter));
@@ -370,6 +388,23 @@ inline void menuFromJson(json_t* o, MenuSettings& m) {
 				const double v = json_number_value(x);
 				if (v >= 0.05 && v <= 0.95) m.vaPw[i] = float(v);
 			}
+		}
+	if (json_t* fm = json_object_get(o, "fm"); json_is_array(fm))
+		for (int s = 0; s < 2 && s < int(json_array_size(fm)); s++) {
+			json_t* j = json_array_get(fm, size_t(s));
+			if (!json_is_object(j)) continue;
+			FmParams& f = m.fm[s];
+			getInt(j, "algo", f.algo, 0, kFmAlgoCount - 1);
+			json_t *r = json_object_get(j, "ratio"), *l = json_object_get(j, "level"), *d = json_object_get(j, "decay");
+			for (int i = 0; i < 4; i++) {
+				if (json_is_array(r)) getIntAt(r, i, f.ratio[i], 0, kFmRatioCount - 1);
+				json_t* lv = json_is_array(l) ? json_array_get(l, size_t(i)) : nullptr;
+				json_t* dv = json_is_array(d) ? json_array_get(d, size_t(i)) : nullptr;
+				if (json_is_number(lv) && json_number_value(lv) >= 0.0 && json_number_value(lv) <= 1.0) f.level[i] = float(json_number_value(lv));
+				if (json_is_number(dv) && json_number_value(dv) >= 0.0 && json_number_value(dv) <= 1.0) f.decay[i] = float(json_number_value(dv));
+			}
+			json_t* fb = json_object_get(j, "feedback");
+			if (json_is_number(fb) && json_number_value(fb) >= 0.0 && json_number_value(fb) <= 1.0) f.feedback = float(json_number_value(fb));
 		}
 	getBool(o, "filterHp", m.filterHp);
 	getBool(o, "blendEqualPower", m.blendEqualPower);
