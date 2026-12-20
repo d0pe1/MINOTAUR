@@ -5,6 +5,7 @@
 // right-click actions that change sequencer structure go through a small lock-free command
 // queue and are applied at a sample boundary (spec §12.1). Plain menu flags are read per
 // sample. Param, input and output IDs are append-only: never reorder them.
+#include "param_map.hpp"
 #include "plugin.hpp"
 #include "state_json.hpp"
 
@@ -16,8 +17,6 @@ using namespace minotaur;
 
 namespace {
 
-constexpr float kTempoMinHz = 0.5f, kTempoRatio = 80.f; // 0.5 .. 40 steps/s
-constexpr float kTempoDefault = 0.6327f;                // 8 steps/s = 120 BPM in 16ths
 
 struct ScaleQuantity : ParamQuantity {
 	std::string getDisplayValueString() override {
@@ -254,6 +253,12 @@ struct Minotaur : Module {
 		menu.unitSeed = uint32_t(random::u32() & 0x7fffffff);
 		lastLen[0] = lastLen[1] = 8;
 		inst.engine.seq.randomizePattern(random::u64()); // a new module plays at once
+		for (int i = 0; i < kLockableParams; i++) { // locks and presets use param_map.hpp's ranges
+			float lo, hi;
+			paramRange(i, lo, hi);
+			if (paramQuantities[i]->minValue != lo || paramQuantities[i]->maxValue != hi)
+				WARN("MINOTAUR: param %d range differs from param_map.hpp", i);
+		}
 	}
 	~Minotaur() override {
 		if (extraJson) json_decref(extraJson);
@@ -342,60 +347,18 @@ struct Minotaur : Module {
 		q.s.rootMidi = uint8_t(clamp(root, 0, 127));
 
 		// Sequencer engine parameters.
-		SeqParams& sp = inst.seqParams;
-		sp.tempoHz = kTempoMinHz * std::pow(kTempoRatio, params[TEMPO_PARAM].getValue());
-		for (int h = 0; h < 2; h++) {
-			sp.corrupt[h] = clamp(params[CORRUPT1_PARAM + h].getValue() + inputs[CORRUPT1_INPUT + h].getVoltage() / 10.f, 0.f, 1.f);
-			sp.range[h] = cvRangeScale(params[RANGE1_PARAM + h].getValue(), menu.fullCvRange);
+		{
+			float k[PARAMS_LEN];
+			for (int i = 0; i < PARAMS_LEN; i++) k[i] = params[i].getValue();
+			const float cc[2] = {inputs[CORRUPT1_INPUT].getVoltage(), inputs[CORRUPT2_INPUT].getVoltage()};
+			seqParamsFromKnobs(k, cc, menu, inst.seqParams);
 		}
-		sp.egTrigMix = params[EG_MIX_PARAM].getValue();
-		sp.glideFraction = menu.glideTime == 0 ? 0.25f : (menu.glideTime == 2 ? 1.f : 0.5f);
-		sp.unipolar = menu.unipolar;
-		sp.resetRecallsBuffer = menu.resetRecallsBuffer;
 
 		// Voice parameters, after this sample's steps (their locks apply on the same sample).
 		auto fillVoice = [&]() {
-		VoiceParams& vp = inst.voiceParams;
-		vp.source[0] = menu.source[0];
-		vp.source[1] = menu.source[1];
-		vp.vcoFreq = pv(VCO_FREQ_PARAM);
-		vp.vcoEg1Amt = pv(VCO_EG_PARAM);
-		vp.vcoSeqAmt = pv(VCO_SEQ_PARAM);
-		vp.modFreq = pv(MOD_FREQ_PARAM);
-		vp.modEg1Amt = pv(MOD_EG_PARAM);
-		vp.modSeqAmt = pv(MOD_SEQ_PARAM);
-		vp.modRange = menu.modRange;
-		vp.fmAmt = pv(FM_PARAM);
-		vp.fmTracks = menu.fmTracks;
-		vp.vcoLvl = pv(VCO_LVL_PARAM);
-		vp.modLvl = pv(MOD_LVL_PARAM);
-		vp.ringLvl = pv(RING_LVL_PARAM);
-		vp.noiseLvl = pv(NOISE_LVL_PARAM);
-		vp.noiseTone = pv(NOISE_TONE_PARAM);
-		vp.sat = menu.sat;
-		vp.fold = pv(FOLD_PARAM);
-		vp.foldEgAmt = pv(FOLD_EG_PARAM);
-		vp.foldSeqAmt = pv(FOLD_SEQ_PARAM);
-		vp.bias = pv(BIAS_PARAM);
-		vp.foldModel = menu.foldModel;
-		vp.cutoff = pv(CUTOFF_PARAM);
-		vp.cutoffEgAmt = pv(CUTOFF_EG_PARAM);
-		vp.cutoffSeqAmt = pv(CUTOFF_SEQ_PARAM);
-		vp.resonance = pv(RES_PARAM);
-		vp.filterMode = pv(FILTER_MODE_PARAM);
-		vp.filterHp = menu.filterHp;
-		static const Order kOrder[3] = {Order::FoldThenFilter, Order::Parallel, Order::FilterThenFold};
-		vp.order = kOrder[clamp(int(std::round(pv(ORDER_PARAM))), 0, 2)];
-		vp.blend = pv(BLEND_PARAM);
-		vp.blendEqualPower = menu.blendEqualPower;
-		vp.volume = pv(VOLUME_PARAM);
-		vp.uMix1Lvl = pv(UMIX_LVL_PARAM);
-		vp.eg1Decay = pv(EG1_DECAY_PARAM);
-		vp.eg2Decay = pv(EG2_DECAY_PARAM);
-		vp.character = menu.character;
-		vp.seed = menu.unitSeed;
-		vp.oversample = menu.oversample;
-		vp.limiter = menu.limiter;
+			float k[PARAMS_LEN];
+			for (int i = 0; i < PARAMS_LEN; i++) k[i] = pv(i);
+			voiceParamsFromKnobs(k, menu, inst.voiceParams);
 		};
 
 		// Jacks.
@@ -556,45 +519,18 @@ private:
 
 	// ---- parameter locks (spec §9): sound knobs only, REPLACE, held until the owning head's
 	// next played step. The knob itself never moves.
-	static constexpr int kLockable = EG_MIX_PARAM + 1; // VCO_FREQ .. EG_MIX
-	int8_t lockOwner[kLockable];                       // -1 = the knob rules, else the head
-	float lockValue[kLockable] = {};
-	bool locksInit = false;
+	LockTable locks; // src/param_map.hpp: shared with the headless preset renderer
 
-	float pv(int id) { return (id < kLockable && lockOwner[id] >= 0) ? lockValue[id] : params[id].getValue(); }
-
-	void applyLocks(const SeqFrameOut& o) {
-		if (!locksInit) {
-			for (int8_t& l : lockOwner) l = -1;
-			locksInit = true;
-		}
-		Sequencer& q = inst.engine.seq;
-		if (isReference(q.s.mode)) { // Classic ignores locks
-			for (int8_t& l : lockOwner) l = -1;
-			return;
-		}
-		for (int h = 0; h < 2; h++) {
-			if (!o.tick[h].trigger) continue;
-			for (int8_t& l : lockOwner)
-				if (l == h) l = -1;
-			const Step& st = q.stepAt(h, o.tick[h].play);
-			for (int k = 0; k < kLocks; k++) {
-				const int p = st.lockParam[k];
-				if (p >= kLockable) continue;
-				const ParamQuantity* pq = paramQuantities[p];
-				lockOwner[p] = int8_t(h);
-				lockValue[p] = pq->minValue + (pq->maxValue - pq->minValue) * float(st.lockVal[k]) / 65535.f;
-			}
-		}
-	}
+	float pv(int id) { return locks.get(id, params[id].getValue()); }
+	void applyLocks(const SeqFrameOut& o) { locks.apply(inst.engine.seq, o); }
 
 public:
-	// UI: the step's lockable parameter names and the current knob as a lock value.
-	static bool lockable(int id) { return id >= 0 && id < kLockable; }
+	// UI: which knobs a step can lock, and the current knob as a lock value.
+	static bool lockable(int id) { return id >= 0 && id < kLockableParams; }
 	uint16_t knobAsLock(int id) {
-		const ParamQuantity* pq = paramQuantities[id];
-		const float span = pq->maxValue - pq->minValue;
-		return uint16_t(clamp(span > 0.f ? (params[id].getValue() - pq->minValue) / span : 0.f, 0.f, 1.f) * 65535.f + 0.5f);
+		float lo, hi;
+		paramRange(id, lo, hi);
+		return uint16_t(clamp((params[id].getValue() - lo) / (hi - lo), 0.f, 1.f) * 65535.f + 0.5f);
 	}
 
 private:
@@ -1244,5 +1180,14 @@ struct MinotaurWidget : ModuleWidget {
 		menu->addChild(createBoolPtrMenuItem("Output soft limiter", "", &m->menu.limiter));
 	}
 };
+
+// The module's IDs and src/param_map.hpp must agree: presets and the headless tools use the
+// latter.
+static_assert(int(Minotaur::PARAMS_LEN) == pid::COUNT, "param count");
+static_assert(int(Minotaur::EG_MIX_PARAM) == pid::EG_MIX && int(Minotaur::CORRUPT1_PARAM) == pid::CORRUPT1 &&
+                  int(Minotaur::TEMPO_PARAM) == pid::TEMPO && int(Minotaur::ORDER_PARAM) == pid::ORDER &&
+                  int(Minotaur::VOLUME_PARAM) == pid::VOLUME && int(Minotaur::ROOT_PARAM) == pid::ROOT &&
+                  int(Minotaur::RANGE1_PARAM) == pid::RANGE1 && int(Minotaur::CUTOFF_PARAM) == pid::CUTOFF,
+              "param IDs");
 
 Model* modelMinotaur = createModel<Minotaur, MinotaurWidget>("MINOTAUR");

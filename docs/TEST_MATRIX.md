@@ -29,6 +29,7 @@ behind each check: [LABYRINTH_REFERENCE.md](LABYRINTH_REFERENCE.md).
 | WS-007 | green (M5) | Locks: same parameter replaces, 8 per step, remove one / all, REVERSE carries them; saved and reloaded. Live: VOLUME locked to 0 gave exactly 0 V while the step kept triggering, the knob untouched; removing it brought the sound back on the next step |
 | WS-008 | green (M5) | Snapshot recall on the next bar waits for SEQ1 at step 1; next step lands on the next edge; stopped = at once; a pending recall is saved with the patch |
 | WS-005 | green (M5) | 8 snapshot slots save / recall (live: recall restored the pre-mutation steps), empty slot does nothing; undo content restores steps, FREEZE and slots without moving heads or RNG. Ctrl+Z in the Rack UI itself: not yet exercised live |
+| PRE-001 | green (M5) | Every factory preset loads without warnings and plays 8 s: finite, peak ≤ 6 V, rms ≥ 0.1 V, steps played (`tests/test_presets.cpp`, rendered through the module's own mapping and loader) |
 | QTZ-001 | green (M1) | Range before quantizer; stored CV never overwritten |
 | QTZ-002 | green (M1) | 16 names in manual order; every output is the nearest note of its scale; exact ties go down; NaN → 0 V. Six interval maps are [EXT DEFAULT] (ledger §2.6) |
 | QTZ-003 | green (M1) | Note On transposes the quantized output only while a scale is on |

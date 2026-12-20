@@ -7,6 +7,7 @@ EXTRA_CXXFLAGS += -std=c++17
 SOURCES += $(wildcard src/*.cpp)
 
 DISTRIBUTABLES += res
+DISTRIBUTABLES += presets
 DISTRIBUTABLES += LICENSE
 
 include $(RACK_DIR)/plugin.mk
