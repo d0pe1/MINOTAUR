@@ -53,6 +53,9 @@ enum class Op : uint8_t {
 	SnapSave,   // a slot
 	SnapRecall, // a slot
 	SetContent, // a = mailbox slot (undo / redo; records no undo itself)
+	SetLock,    // a bank, b step, v = param << 16 | value
+	ClearLock,  // a bank, b step, v = param (kNoLock = all)
+	SnapSchedule, // a slot, b = RecallAt (Next step / Next bar; records no undo)
 };
 struct Cmd {
 	Op op;
@@ -64,7 +67,7 @@ inline bool undoable(Op o) {
 	switch (o) {
 		case Op::Toggle: case Op::Clear: case Op::BufferRecall: case Op::RotateReset: case Op::WriteReset:
 		case Op::SetStep: case Op::Reverse: case Op::Invert: case Op::Drift: case Op::MutateOnce:
-		case Op::Freeze: case Op::SnapSave: case Op::SnapRecall: return true;
+		case Op::Freeze: case Op::SnapSave: case Op::SnapRecall: case Op::SetLock: case Op::ClearLock: return true;
 		default: return false;
 	}
 }
@@ -81,15 +84,19 @@ inline const char* opName(Op o) {
 		case Op::Freeze: return "MINOTAUR freeze";
 		case Op::SnapSave: return "MINOTAUR snapshot save";
 		case Op::SnapRecall: return "MINOTAUR snapshot recall";
+		case Op::SetLock: return "MINOTAUR lock";
+		case Op::ClearLock: return "MINOTAUR remove lock";
 		default: return "MINOTAUR edit";
 	}
 }
-// A Step in one command word: bit 0 gate, 1 glide, 2-4 ratchet, 8-14 probability, 32-63 the
+// A Step in one command word: bit 0 gate, 1 glide, 2-4 ratchet, 8-14 probability, 16-19
+// condition, 32-63 the
 // voltage's float bits.
 inline uint64_t packStep(const Step& s) {
 	uint32_t f;
 	std::memcpy(&f, &s.cv, 4);
-	return uint64_t(s.gate) | uint64_t(s.glide) << 1 | uint64_t(s.ratchet & 7) << 2 | uint64_t(s.prob & 127) << 8 | uint64_t(f) << 32;
+	return uint64_t(s.gate) | uint64_t(s.glide) << 1 | uint64_t(s.ratchet & 7) << 2 | uint64_t(s.prob & 127) << 8 |
+	       uint64_t(s.cond & 15) << 16 | uint64_t(f) << 32;
 }
 inline Step unpackStep(uint64_t v) {
 	Step s;
@@ -97,6 +104,7 @@ inline Step unpackStep(uint64_t v) {
 	s.glide = (v >> 1) & 1;
 	s.ratchet = uint8_t((v >> 2) & 7);
 	s.prob = uint8_t((v >> 8) & 127);
+	s.cond = uint8_t((v >> 16) & 15);
 	const uint32_t f = uint32_t(v >> 32);
 	std::memcpy(&s.cv, &f, 4);
 	return s;
@@ -142,6 +150,9 @@ struct Minotaur : Module {
 		float cv[2][kBankSteps] = {};
 		uint8_t prob[2][kBankSteps] = {}, ratchet[2][kBankSteps] = {};
 		bool glide[2][kBankSteps] = {};
+		uint8_t cond[2][kBankSteps] = {};
+		uint8_t lockParam[2][kBankSteps][kLocks] = {};
+		uint16_t lockVal[2][kBankSteps][kLocks] = {};
 		bool frozen = false, snapValid[kSnapshots] = {};
 		int len[2] = {8, 8};
 		int play[2] = {0, 0}, write[2] = {0, 0}; // addresses in each head's space
@@ -342,48 +353,50 @@ struct Minotaur : Module {
 		sp.unipolar = menu.unipolar;
 		sp.resetRecallsBuffer = menu.resetRecallsBuffer;
 
-		// Voice parameters.
+		// Voice parameters, after this sample's steps (their locks apply on the same sample).
+		auto fillVoice = [&]() {
 		VoiceParams& vp = inst.voiceParams;
 		vp.source[0] = menu.source[0];
 		vp.source[1] = menu.source[1];
-		vp.vcoFreq = params[VCO_FREQ_PARAM].getValue();
-		vp.vcoEg1Amt = params[VCO_EG_PARAM].getValue();
-		vp.vcoSeqAmt = params[VCO_SEQ_PARAM].getValue();
-		vp.modFreq = params[MOD_FREQ_PARAM].getValue();
-		vp.modEg1Amt = params[MOD_EG_PARAM].getValue();
-		vp.modSeqAmt = params[MOD_SEQ_PARAM].getValue();
+		vp.vcoFreq = pv(VCO_FREQ_PARAM);
+		vp.vcoEg1Amt = pv(VCO_EG_PARAM);
+		vp.vcoSeqAmt = pv(VCO_SEQ_PARAM);
+		vp.modFreq = pv(MOD_FREQ_PARAM);
+		vp.modEg1Amt = pv(MOD_EG_PARAM);
+		vp.modSeqAmt = pv(MOD_SEQ_PARAM);
 		vp.modRange = menu.modRange;
-		vp.fmAmt = params[FM_PARAM].getValue();
+		vp.fmAmt = pv(FM_PARAM);
 		vp.fmTracks = menu.fmTracks;
-		vp.vcoLvl = params[VCO_LVL_PARAM].getValue();
-		vp.modLvl = params[MOD_LVL_PARAM].getValue();
-		vp.ringLvl = params[RING_LVL_PARAM].getValue();
-		vp.noiseLvl = params[NOISE_LVL_PARAM].getValue();
-		vp.noiseTone = params[NOISE_TONE_PARAM].getValue();
+		vp.vcoLvl = pv(VCO_LVL_PARAM);
+		vp.modLvl = pv(MOD_LVL_PARAM);
+		vp.ringLvl = pv(RING_LVL_PARAM);
+		vp.noiseLvl = pv(NOISE_LVL_PARAM);
+		vp.noiseTone = pv(NOISE_TONE_PARAM);
 		vp.sat = menu.sat;
-		vp.fold = params[FOLD_PARAM].getValue();
-		vp.foldEgAmt = params[FOLD_EG_PARAM].getValue();
-		vp.foldSeqAmt = params[FOLD_SEQ_PARAM].getValue();
-		vp.bias = params[BIAS_PARAM].getValue();
+		vp.fold = pv(FOLD_PARAM);
+		vp.foldEgAmt = pv(FOLD_EG_PARAM);
+		vp.foldSeqAmt = pv(FOLD_SEQ_PARAM);
+		vp.bias = pv(BIAS_PARAM);
 		vp.foldModel = menu.foldModel;
-		vp.cutoff = params[CUTOFF_PARAM].getValue();
-		vp.cutoffEgAmt = params[CUTOFF_EG_PARAM].getValue();
-		vp.cutoffSeqAmt = params[CUTOFF_SEQ_PARAM].getValue();
-		vp.resonance = params[RES_PARAM].getValue();
-		vp.filterMode = params[FILTER_MODE_PARAM].getValue();
+		vp.cutoff = pv(CUTOFF_PARAM);
+		vp.cutoffEgAmt = pv(CUTOFF_EG_PARAM);
+		vp.cutoffSeqAmt = pv(CUTOFF_SEQ_PARAM);
+		vp.resonance = pv(RES_PARAM);
+		vp.filterMode = pv(FILTER_MODE_PARAM);
 		vp.filterHp = menu.filterHp;
 		static const Order kOrder[3] = {Order::FoldThenFilter, Order::Parallel, Order::FilterThenFold};
-		vp.order = kOrder[clamp(int(std::round(params[ORDER_PARAM].getValue())), 0, 2)];
-		vp.blend = params[BLEND_PARAM].getValue();
+		vp.order = kOrder[clamp(int(std::round(pv(ORDER_PARAM))), 0, 2)];
+		vp.blend = pv(BLEND_PARAM);
 		vp.blendEqualPower = menu.blendEqualPower;
-		vp.volume = params[VOLUME_PARAM].getValue();
-		vp.uMix1Lvl = params[UMIX_LVL_PARAM].getValue();
-		vp.eg1Decay = params[EG1_DECAY_PARAM].getValue();
-		vp.eg2Decay = params[EG2_DECAY_PARAM].getValue();
+		vp.volume = pv(VOLUME_PARAM);
+		vp.uMix1Lvl = pv(UMIX_LVL_PARAM);
+		vp.eg1Decay = pv(EG1_DECAY_PARAM);
+		vp.eg2Decay = pv(EG2_DECAY_PARAM);
 		vp.character = menu.character;
 		vp.seed = menu.unitSeed;
 		vp.oversample = menu.oversample;
 		vp.limiter = menu.limiter;
+		};
 
 		// Jacks.
 		InstrumentIn in;
@@ -421,7 +434,10 @@ struct Minotaur : Module {
 		vi.uMix2 = inputs[UMIX2_INPUT].getVoltage();
 
 		InstrumentOut out;
-		inst.process(in, out);
+		inst.processSeq(in, out);
+		applyLocks(out.seq);
+		fillVoice();
+		inst.processVoice(in, out);
 
 		outputs[SEQ1_CV_OUTPUT].setVoltage(out.seq.cv[0]);
 		outputs[SEQ1_TRIG_OUTPUT].setVoltage(out.seq.trig[0]);
@@ -463,6 +479,11 @@ struct Minotaur : Module {
 				d.prob[b][i] = st.prob;
 				d.ratchet[b][i] = st.ratchet;
 				d.glide[b][i] = st.glide;
+				d.cond[b][i] = st.cond;
+				for (int k = 0; k < kLocks; k++) {
+					d.lockParam[b][i][k] = st.lockParam[k];
+					d.lockVal[b][i][k] = st.lockVal[k];
+				}
 			}
 			d.len[b] = q.bankLen(b);
 			d.play[b] = q.playPos(b);
@@ -533,6 +554,51 @@ private:
 	int lastLen[2] = {8, 8}, lastWofs[2] = {0, 0}, lastScale = kScaleMajor;
 	int dispCount = 0, trigFlash[2] = {0, 0};
 
+	// ---- parameter locks (spec §9): sound knobs only, REPLACE, held until the owning head's
+	// next played step. The knob itself never moves.
+	static constexpr int kLockable = EG_MIX_PARAM + 1; // VCO_FREQ .. EG_MIX
+	int8_t lockOwner[kLockable];                       // -1 = the knob rules, else the head
+	float lockValue[kLockable] = {};
+	bool locksInit = false;
+
+	float pv(int id) { return (id < kLockable && lockOwner[id] >= 0) ? lockValue[id] : params[id].getValue(); }
+
+	void applyLocks(const SeqFrameOut& o) {
+		if (!locksInit) {
+			for (int8_t& l : lockOwner) l = -1;
+			locksInit = true;
+		}
+		Sequencer& q = inst.engine.seq;
+		if (isReference(q.s.mode)) { // Classic ignores locks
+			for (int8_t& l : lockOwner) l = -1;
+			return;
+		}
+		for (int h = 0; h < 2; h++) {
+			if (!o.tick[h].trigger) continue;
+			for (int8_t& l : lockOwner)
+				if (l == h) l = -1;
+			const Step& st = q.stepAt(h, o.tick[h].play);
+			for (int k = 0; k < kLocks; k++) {
+				const int p = st.lockParam[k];
+				if (p >= kLockable) continue;
+				const ParamQuantity* pq = paramQuantities[p];
+				lockOwner[p] = int8_t(h);
+				lockValue[p] = pq->minValue + (pq->maxValue - pq->minValue) * float(st.lockVal[k]) / 65535.f;
+			}
+		}
+	}
+
+public:
+	// UI: the step's lockable parameter names and the current knob as a lock value.
+	static bool lockable(int id) { return id >= 0 && id < kLockable; }
+	uint16_t knobAsLock(int id) {
+		const ParamQuantity* pq = paramQuantities[id];
+		const float span = pq->maxValue - pq->minValue;
+		return uint16_t(clamp(span > 0.f ? (params[id].getValue() - pq->minValue) / span : 0.f, 0.f, 1.f) * 65535.f + 0.5f);
+	}
+
+private:
+
 	void applyCommands() {
 		uint32_t t = qTail.load(std::memory_order_relaxed);
 		const uint32_t h = qHead.load(std::memory_order_acquire);
@@ -560,6 +626,9 @@ private:
 				case Op::SnapSave: q.snapshotSave(c.a); break;
 				case Op::SnapRecall: q.snapshotRecall(c.a); break;
 				case Op::SetContent: q.setContent(mail[c.a % kMail]); break;
+				case Op::SetLock: q.setLock(c.a, c.b, uint8_t(c.v >> 16), uint16_t(c.v & 0xffff)); break;
+				case Op::ClearLock: q.clearLock(c.a, c.b, uint8_t(c.v)); break;
+				case Op::SnapSchedule: q.scheduleRecall(c.a, RecallAt(c.b)); break;
 				case Op::Toggle: q.toggleStep(c.a, c.b); break;
 				case Op::SetMode: {
 					const bool chained = isChained(q.s.mode);
@@ -603,6 +672,7 @@ Step shownStep(const Minotaur* m, int b, int i) {
 	s.prob = d.prob[b][i];
 	s.ratchet = d.ratchet[b][i];
 	s.glide = d.glide[b][i];
+	s.cond = d.cond[b][i];
 	return s;
 }
 void sendStep(Minotaur* m, int b, int i, const Step& s) { m->push(Cmd{Op::SetStep, uint8_t(b), uint8_t(i), packStep(s)}); }
@@ -649,8 +719,64 @@ std::string stepSummary(const Minotaur* m, int b, int i) {
 		if (s.prob < 100) t += string::f("  %d%%", s.prob);
 		if (s.ratchet > 1) t += string::f("  x%d", s.ratchet);
 		if (s.glide) t += "  glide";
+		if (s.cond != CondAlways) t += std::string("  ") + condName(s.cond);
+		int n = 0;
+		for (int k = 0; k < kLocks; k++) n += m->disp.lockParam[b][i][k] != kNoLock;
+		if (n) t += string::f("  %d lock%s", n, n > 1 ? "s" : "");
 	}
 	return t;
+}
+
+// One lock of one step as a slider over the parameter's whole range (0..100 %).
+struct LockQuantity : Quantity {
+	Minotaur* m = nullptr;
+	int b = 0, i = 0, param = 0;
+	float v = 0.f;
+	void setValue(float x) override {
+		v = clamp(x, 0.f, 1.f);
+		m->push(Cmd{Op::SetLock, uint8_t(b), uint8_t(i), uint64_t(param) << 16 | uint64_t(v * 65535.f + 0.5f)});
+	}
+	float getValue() override { return v; }
+	float getDefaultValue() override { return 0.5f; }
+	std::string getLabel() override { return m->paramQuantities[param]->name; }
+	std::string getDisplayValueString() override { return string::f("%.1f", v * 100.f); }
+	std::string getUnit() override { return " %"; }
+};
+struct LockSlider : ui::Slider {
+	LockSlider(Minotaur* m, int b, int i, int param, uint16_t value) {
+		auto* q = new LockQuantity;
+		q->m = m;
+		q->b = b;
+		q->i = i;
+		q->param = param;
+		q->v = float(value) / 65535.f;
+		quantity = q;
+		box.size.x = 260.f;
+	}
+	~LockSlider() override { delete quantity; }
+};
+
+void appendLockMenu(Menu* menu, Minotaur* m, int b, int i) {
+	const Minotaur::Display& d = m->disp;
+	int n = 0;
+	for (int k = 0; k < kLocks; k++) {
+		const int p = d.lockParam[b][i][k];
+		if (p == kNoLock) continue;
+		n++;
+		menu->addChild(new LockSlider(m, b, i, p, d.lockVal[b][i][k]));
+		menu->addChild(createMenuItem(std::string("Remove ") + m->paramQuantities[p]->name, "",
+		                              [=]() { m->push(Cmd{Op::ClearLock, uint8_t(b), uint8_t(i), uint64_t(p)}); }));
+	}
+	if (n) {
+		menu->addChild(createMenuItem("Remove all locks", "", [=]() { m->push(Cmd{Op::ClearLock, uint8_t(b), uint8_t(i), kNoLock}); }));
+		menu->addChild(new MenuSeparator);
+	}
+	menu->addChild(createSubmenuItem("Add lock (at the knob's current value)", n >= kLocks ? "full" : "", [=](Menu* sm) {
+		for (int p = 0; Minotaur::lockable(p); p++)
+			sm->addChild(createMenuItem(m->paramQuantities[p]->name, "", [=]() {
+				m->push(Cmd{Op::SetLock, uint8_t(b), uint8_t(i), uint64_t(p) << 16 | m->knobAsLock(p)});
+			}));
+	}));
 }
 
 void appendStepMenu(Menu* menu, Minotaur* m, int b, int i) {
@@ -671,7 +797,17 @@ void appendStepMenu(Menu* menu, Minotaur* m, int b, int i) {
 		s.glide = !s.glide;
 		sendStep(m, b, i, s);
 	}));
-	if (m->disp.classic) menu->addChild(createMenuLabel("Probability, ratchets and glide play in MINOTAUR mode"));
+	std::vector<std::string> conds;
+	for (int c = 0; c < kCondCount; c++) conds.push_back(condName(uint8_t(c)));
+	menu->addChild(createIndexSubmenuItem("Condition", conds, [=]() { return int(m->disp.cond[b][i]); }, [=](int c) {
+		Step s = shownStep(m, b, i);
+		s.cond = uint8_t(c);
+		sendStep(m, b, i, s);
+	}));
+	int n = 0;
+	for (int k = 0; k < kLocks; k++) n += m->disp.lockParam[b][i][k] != kNoLock;
+	menu->addChild(createSubmenuItem("Locks", n ? string::f("%d", n) : "", [=](Menu* sm) { appendLockMenu(sm, m, b, i); }));
+	if (m->disp.classic) menu->addChild(createMenuLabel("Probability, ratchets, glide, conditions and locks play in MINOTAUR mode"));
 }
 
 // Two rows of 16 steps. Row = bank. Filled red = gate on; the bar = stored voltage (centre
@@ -740,7 +876,22 @@ struct StepGrid : widget::OpaqueWidget {
 					nvgFillColor(args.vg, nvgRGBA(0xf0, 0xf0, 0xf0, a));
 					nvgFill(args.vg);
 				}
-				// Glide: a slope in the lower left corner.
+				// Locks: a bronze square in the top right corner. A condition: a cyan one beside it.
+			bool locked = false;
+			for (int k = 0; k < kLocks; k++) locked |= d.lockParam[b][i][k] != kNoLock;
+			if (locked) {
+				nvgBeginPath(args.vg);
+				nvgRect(args.vg, x + w - 4.6f, y + 1.6f, 2.4f, 2.4f);
+				nvgFillColor(args.vg, nvgTransRGBA(kBronze, a));
+				nvgFill(args.vg);
+			}
+			if (d.cond[b][i] != CondAlways) {
+				nvgBeginPath(args.vg);
+				nvgRect(args.vg, x + w - 7.6f, y + 1.6f, 2.4f, 2.4f);
+				nvgFillColor(args.vg, nvgTransRGBA(kCyan, a));
+				nvgFill(args.vg);
+			}
+			// Glide: a slope in the lower left corner.
 				if (d.glide[b][i]) {
 					nvgBeginPath(args.vg);
 					nvgMoveTo(args.vg, x + 2.f, y + h - 4.f);
@@ -1054,7 +1205,15 @@ struct MinotaurWidget : ModuleWidget {
 			sm->addChild(new MenuSeparator);
 			for (int i = 0; i < kSnapshots; i++)
 				sm->addChild(createMenuItem(string::f("Recall slot %d", i + 1), m->disp.snapValid[i] ? "" : "empty",
-				                            [=]() { m->push(Cmd{Op::SnapRecall, uint8_t(i)}); }, !m->disp.snapValid[i]));
+				                            [=]() {
+					                            // Now: undoable at once. Scheduled: lands on SEQ1's clock.
+					                            if (m->menu.recallAt == 0) m->push(Cmd{Op::SnapRecall, uint8_t(i)});
+					                            else m->push(Cmd{Op::SnapSchedule, uint8_t(i), m->menu.recallAt});
+				                            },
+				                            !m->disp.snapValid[i]));
+			sm->addChild(new MenuSeparator);
+			sm->addChild(createIndexSubmenuItem("Recall timing", {"Now", "On the next step", "On the next bar (SEQ1 back at step 1)"},
+			                                    [=]() { return int(m->menu.recallAt); }, [=](int k) { m->menu.recallAt = uint8_t(k); }));
 		}));
 		menu->addChild(createIndexSubmenuItem("Glide time", {"A quarter of a step", "Half a step", "A whole step"},
 		                                      [=]() { return int(m->menu.glideTime); }, [=](int i) { m->menu.glideTime = uint8_t(i); }));

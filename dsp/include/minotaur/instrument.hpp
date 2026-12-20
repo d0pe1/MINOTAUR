@@ -42,7 +42,13 @@ public:
 	}
 
 	void process(InstrumentIn& in, InstrumentOut& out) {
-		engine.process(in.seq, seqParams, out.seq);
+		processSeq(in, out);
+		processVoice(in, out);
+	}
+	// The two halves of one sample, so a caller can apply what this sample's steps decided
+	// (parameter locks) to voiceParams before the voice runs: same sample, spec §4.1 item 6.
+	void processSeq(InstrumentIn& in, InstrumentOut& out) { engine.process(in.seq, seqParams, out.seq); }
+	void processVoice(InstrumentIn& in, InstrumentOut& out) {
 		const bool manual = trigSchmitt.process(in.trigger) || in.triggerButton;
 		float common = out.seq.egVelocity;
 		if (manual) common = 1.f;

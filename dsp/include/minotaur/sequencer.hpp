@@ -44,8 +44,49 @@ struct Step {
 	uint8_t prob = 100;   // % chance an ON step fires
 	uint8_t ratchet = 1;  // 1..4 triggers spread over the step
 	bool glide = false;   // the CV slides into this step instead of jumping
+	uint8_t cond = 0;     // a StepCond: which loops the step plays on
+	// Parameter locks (spec §9): while this step is the head's last played step, these
+	// module parameters take these values (0..65535 over the parameter's range) instead of
+	// their knobs. kNoLock marks an empty entry.
+	uint8_t lockParam[8] = {255, 255, 255, 255, 255, 255, 255, 255};
+	uint16_t lockVal[8] = {};
 };
 constexpr int kMaxRatchet = 4;
+constexpr int kLocks = 8;
+constexpr uint8_t kNoLock = 255;
+
+// [EXT] Step conditions: on which passes of its head through the sequence a step plays.
+// A:B = the A-th of every B loops. Counted per head from RESET (the first loop is 1).
+enum StepCond : uint8_t {
+	CondAlways = 0,
+	Cond1of2, Cond2of2, Cond1of3, Cond2of3, Cond3of3, Cond1of4, Cond2of4, Cond3of4, Cond4of4,
+	CondFirst,    // only the first loop after RESET
+	CondNotFirst, // every loop but the first
+	kCondCount
+};
+inline bool condPasses(uint8_t c, uint32_t loop) { // loop counts from 0
+	switch (c) {
+		case Cond1of2: return loop % 2 == 0;
+		case Cond2of2: return loop % 2 == 1;
+		case Cond1of3: return loop % 3 == 0;
+		case Cond2of3: return loop % 3 == 1;
+		case Cond3of3: return loop % 3 == 2;
+		case Cond1of4: return loop % 4 == 0;
+		case Cond2of4: return loop % 4 == 1;
+		case Cond3of4: return loop % 4 == 2;
+		case Cond4of4: return loop % 4 == 3;
+		case CondFirst: return loop == 0;
+		case CondNotFirst: return loop > 0;
+		default: return true;
+	}
+}
+inline const char* condName(uint8_t c) {
+	static const char* n[kCondCount] = {"Always", "1:2", "2:2", "1:3", "2:3", "3:3", "1:4", "2:4", "3:4", "4:4", "First loop", "Not first loop"};
+	return c < kCondCount ? n[c] : "Always";
+}
+
+// [EXT] When a snapshot recall takes effect.
+enum class RecallAt : uint8_t { Now = 0, NextStep = 1, NextBar = 2 };
 constexpr int kSnapshots = 8;
 
 struct Bank {
@@ -58,6 +99,7 @@ struct Head {
 	bool armed = true;      // the next clock plays `pos` instead of advancing first
 	uint8_t writeOffset = 0; // write head = play head + offset (kept across RESET)
 	bool flipPending = false; // a BIT FLIP press or jack edge waiting for the next write step
+	uint32_t loop = 0;        // [EXT] passes through the sequence since RESET (step conditions)
 };
 
 // What one clock edge of one head did, for the trace and the UI.
@@ -65,7 +107,7 @@ struct TickResult {
 	bool ticked = false;
 	uint8_t play = 0, write = 0;
 	bool trigger = false;     // the play step fires: gate ON and (MINOTAUR modes) its probability passed
-	bool skipped = false;     // gate ON but the probability said no
+	bool skipped = false;     // gate ON but the probability or the condition said no
 	uint8_t ratchet = 1;      // triggers to spread over this step (1 in Classic)
 	bool glide = false;       // the CV slides into this step (never in Classic)
 	bool flipped = false;     // the write step's gate changed
@@ -113,6 +155,8 @@ struct SeqState {
 	uint64_t ticks[2] = {0, 0};
 	BufferSlot buffer;
 	BufferSlot snaps[kSnapshots]; // [EXT] snapshot slots
+	int8_t pendingSnap = -1;      // [EXT] a scheduled recall: slot, or -1
+	RecallAt pendingAt = RecallAt::Now;
 };
 static_assert(std::is_trivially_copyable<SeqState>::value, "snapshots are plain copies");
 
@@ -159,10 +203,22 @@ public:
 		TickResult r;
 		if (!s.running) return r;
 		Head& hd = s.heads[h];
+		// A scheduled snapshot recall lands on SEQ1's edge: the next one, or the one that
+		// brings SEQ1 back to step 1.
+		if (h == 0 && s.pendingSnap >= 0) {
+			const int l0 = activeLen(0), next = hd.armed ? hd.pos % l0 : (hd.pos % l0 + 1) % l0;
+			if (s.pendingAt != RecallAt::NextBar || next == 0) {
+				recallSlot(s.snaps[s.pendingSnap % kSnapshots]);
+				s.pendingSnap = -1;
+			}
+		}
 		int len = activeLen(h);
 		int pos = hd.pos % len;
 		if (hd.armed) hd.armed = false;
-		else pos = (pos + 1) % len;
+		else {
+			pos = (pos + 1) % len;
+			if (pos == 0) hd.loop++;
+		}
 		hd.pos = uint8_t(pos);
 		int w = (pos + hd.writeOffset) % len;
 
@@ -193,7 +249,7 @@ public:
 		const float up = s.probRng[h].uniform(); // drawn every tick: the stream never depends on the data
 		r.trigger = ps.gate;
 		if (!isReference(s.mode)) {
-			if (ps.gate && up * 100.f >= float(ps.prob)) {
+			if (ps.gate && (!condPasses(ps.cond, hd.loop) || up * 100.f >= float(ps.prob))) {
 				r.trigger = false;
 				r.skipped = true;
 			}
@@ -213,6 +269,7 @@ public:
 		for (int h = 0; h < 2; h++) {
 			s.heads[h].pos = uint8_t(h == 1 && isChained(s.mode) ? s.chainOffset % activeLen(1) : 0);
 			s.heads[h].armed = true;
+			s.heads[h].loop = 0;
 		}
 	}
 	// ADVANCE: both play (and so write) heads one bit; only while stopped (p. 36).
@@ -337,6 +394,43 @@ public:
 	void snapshotRecall(int i) {
 		if (i >= 0 && i < kSnapshots) recallSlot(s.snaps[i]);
 	}
+	// Now, or at SEQ1's next edge / next return to step 1 (a later schedule replaces an
+	// earlier one). Empty slots are ignored.
+	void scheduleRecall(int i, RecallAt at) {
+		if (i < 0 || i >= kSnapshots || !s.snaps[i].valid) return;
+		if (at == RecallAt::Now || !s.running) {
+			recallSlot(s.snaps[i]);
+			s.pendingSnap = -1;
+			return;
+		}
+		s.pendingSnap = int8_t(i);
+		s.pendingAt = at;
+	}
+
+	// [EXT] Parameter locks on a stored step. Setting a parameter already locked on the step
+	// replaces its value; a full step (kLocks) ignores new ones.
+	bool setLock(int bank, int i, uint8_t param, uint16_t value) {
+		if (bank < 0 || bank > 1 || i < 0 || i >= kBankSteps || param == kNoLock) return false;
+		Step& st = s.banks[bank].steps[i];
+		int free = -1;
+		for (int k = 0; k < kLocks; k++) {
+			if (st.lockParam[k] == param) {
+				st.lockVal[k] = value;
+				return true;
+			}
+			if (free < 0 && st.lockParam[k] == kNoLock) free = k;
+		}
+		if (free < 0) return false;
+		st.lockParam[free] = param;
+		st.lockVal[free] = value;
+		return true;
+	}
+	void clearLock(int bank, int i, uint8_t param) {
+		if (bank < 0 || bank > 1 || i < 0 || i >= kBankSteps) return;
+		Step& st = s.banks[bank].steps[i];
+		for (int k = 0; k < kLocks; k++)
+			if (param == kNoLock || st.lockParam[k] == param) st.lockParam[k] = kNoLock;
+	}
 
 	// ---- [EXT] step editing and mutations (UI thread, between samples) --------------------
 	// Writes one stored step as given, clamped to its valid ranges.
@@ -348,6 +442,7 @@ public:
 		st.prob = uint8_t(v.prob > 100 ? 100 : v.prob);
 		st.ratchet = uint8_t(v.ratchet < 1 ? 1 : (v.ratchet > kMaxRatchet ? kMaxRatchet : v.ratchet));
 		st.glide = v.glide;
+		st.cond = v.cond < kCondCount ? v.cond : uint8_t(CondAlways); // locks are edited on their own
 	}
 	// Each works on what head h plays: its bank inside LENGTH, or the whole chain when chained.
 	void reverse(int h) {

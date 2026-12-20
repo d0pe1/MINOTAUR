@@ -24,7 +24,7 @@ being referenced; no Moog code, firmware, circuits or artwork are used.
 | M1 headless sequencer | done: `dsp/include/minotaur/{rng,quantizer,sequencer,clock}.hpp`, 74 checks green |
 | M2 signal graph + CHARACTER | done: `voice.hpp`, `instrument.hpp`, 40 checks green, ~2.5 % of a core |
 | M3 VCV module | done: 52 HP panel, clickable step grid, 50 params / 25 inputs / 15 outputs, saves and reloads exactly; checked in Rack Pro 2.6.6 (sandbox) |
-| M5 workstation, first part | done: per-step probability, ratchets, glide; step editor; freeze, mutate, reverse, invert, drift; 8 snapshots; undo. Locks, conditions and scheduled recall are next |
+| M5 workstation | done: per-step probability, ratchets, glide, conditions, up to 8 parameter locks; step editor; freeze, mutate, reverse, invert, drift; 8 snapshots with recall now / next step / next bar; undo |
 | M4 engines · M6 agent/live | open |
 
 ![MINOTAUR panel](docs/img/panel.png)
@@ -96,9 +96,15 @@ Tools: [tools/tools.md](tools/tools.md).
   in over a quarter, half or a whole step, set under *Glide time*). These play in MINOTAUR
   mode; Classic ignores them and stays the Labyrinth. Probability draws from its own seeded
   stream, so a patch plays the same way every time and CORRUPT is not affected by it.
+  **Conditions** (cyan mark): play on the A-th of every B loops (1:2 … 4:4), only the first
+  loop after RESET, or every loop but the first. **Locks** (bronze mark): up to 8 sound
+  knobs per step take their own values while that step is the last one its sequencer
+  played; the knob itself never moves. Add a lock from the step menu (it starts at the
+  knob's value), then move its slider.
 - **Workstation** (right-click): *Freeze* (CORRUPT writes nothing, BIT FLIP still does),
   *Mutate* per sequencer (mutate once gentle / strong, reverse, invert voltages, drift),
-  *Snapshots* (8 slots saved with the patch, besides the BUFFER). Every step edit, mutation,
+  *Snapshots* (8 slots saved with the patch, besides the BUFFER; recall now, on the next
+  step or on the next bar, when SEQ1 is back at step 1). Every step edit, mutation,
   clear and recall is one **Ctrl+Z** undo step; undo restores the sequence without moving
   the play heads.
 - **Right-click**: sequencer mode (MINOTAUR / Classic), BIT FLIP jack behaviour, unipolar

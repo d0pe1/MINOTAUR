@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <vector>
 
 using namespace minotaur;
@@ -814,6 +815,92 @@ static void testWorkstation() {
 		u.setContent(c0);
 		check(banksEqual(pre, u.s) && !u.s.frozen && !u.s.snaps[1].valid && u.s.heads[0].pos == head && u.s.cvRng[0].state == rng,
 		      "content restore (undo) brings back steps, FREEZE and slots, and leaves heads and RNG where they are");
+	}
+	{ // conditions: a one-step sequence, so every tick is a new loop
+		auto plays = [](uint8_t c) {
+			Sequencer q(12);
+			q.setMode(SeqMode::Minotaur16);
+			q.setLength(0, 1);
+			Step st;
+			st.gate = true;
+			st.cond = c;
+			q.setStep(0, 0, st);
+			q.setRunning(true);
+			std::string p;
+			for (int i = 0; i < 8; i++) p += q.tick(0, 0.f).trigger ? 'x' : '.';
+			return p;
+		};
+		check(plays(CondAlways) == "xxxxxxxx" && plays(Cond1of2) == "x.x.x.x." && plays(Cond2of2) == ".x.x.x.x" &&
+		          plays(Cond3of4) == "..x...x." && plays(CondFirst) == "x......." && plays(CondNotFirst) == ".xxxxxxx",
+		      "conditions: A:B plays the A-th of every B loops; First / Not first");
+		Sequencer q(12);
+		q.setMode(SeqMode::Minotaur16);
+		q.setLength(0, 1);
+		Step st;
+		st.gate = true;
+		st.cond = CondFirst;
+		q.setStep(0, 0, st);
+		q.setRunning(true);
+		q.tick(0, 0.f);
+		q.tick(0, 0.f);
+		q.reset();
+		check(q.tick(0, 0.f).trigger, "RESET starts the loop count again (First plays after a reset)");
+		Sequencer r(12);
+		r.setMode(SeqMode::Reference8);
+		r.setLength(0, 1);
+		r.setStep(0, 0, st);
+		r.setRunning(true);
+		r.tick(0, 0.f);
+		check(r.tick(0, 0.f).trigger, "Classic ignores conditions");
+	}
+	{ // scheduled snapshot recall
+		Sequencer q(13);
+		q.randomizePattern(99);
+		q.setMode(SeqMode::Minotaur16);
+		q.setLength(0, 4);
+		q.setRunning(true);
+		q.snapshotSave(0);
+		const SeqState saved = q.s;
+		q.clear();
+		q.tick(0, 0.f); // plays step 0
+		q.scheduleRecall(0, RecallAt::NextBar);
+		q.tick(0, 0.f); // step 1
+		q.tick(0, 0.f); // step 2
+		const bool waited = !banksEqual(saved, q.s);
+		q.tick(0, 0.f); // step 3
+		q.tick(0, 0.f); // back to step 0: the recall lands here, before the step plays
+		check(waited && banksEqual(saved, q.s) && q.s.pendingSnap < 0, "recall on the next bar waits for SEQ1's return to step 1");
+		q.clear();
+		q.scheduleRecall(0, RecallAt::NextStep);
+		const bool notYet = !banksEqual(saved, q.s);
+		q.tick(0, 0.f);
+		check(notYet && banksEqual(saved, q.s), "recall on the next step lands on SEQ1's next edge");
+		q.setRunning(false);
+		q.clear();
+		q.scheduleRecall(0, RecallAt::NextBar);
+		check(banksEqual(saved, q.s), "stopped, a scheduled recall happens at once");
+	}
+	{ // locks: stored with the step
+		Sequencer q(14);
+		q.setMode(SeqMode::Minotaur16);
+		check(q.setLock(0, 2, 16, 40000) && q.setLock(0, 2, 16, 1000) && q.s.banks[0].steps[2].lockVal[0] == 1000 &&
+		          q.s.banks[0].steps[2].lockParam[1] == kNoLock,
+		      "a second lock on the same parameter replaces the value");
+		bool full = true;
+		for (int p = 0; p < kLocks - 1; p++) full &= q.setLock(0, 2, uint8_t(p), uint16_t(p));
+		check(full && !q.setLock(0, 2, 99, 1), "8 locks per step; the 9th is refused");
+		q.clearLock(0, 2, 16);
+		bool gone = true;
+		for (int k = 0; k < kLocks; k++) gone &= q.s.banks[0].steps[2].lockParam[k] != 16;
+		q.setLength(0, 4);
+		q.reverse(0);
+		int moved = 0;
+		for (int k = 0; k < kLocks; k++) moved += q.s.banks[0].steps[1].lockParam[k] != kNoLock;
+		check(gone && moved == kLocks - 1, "remove one lock; REVERSE carries the locks with their step");
+		q.clearLock(0, 1, kNoLock);
+		int left = 0;
+		for (int k = 0; k < kLocks; k++) left += q.s.banks[0].steps[1].lockParam[k] != kNoLock;
+		check(left == 0, "remove all locks");
 	}
 }
 

@@ -30,6 +30,7 @@ struct MenuSettings {
 	ModRange modRange = ModRange::Audio;
 	bool fullCvRange = false; // CV RANGE knob reaches ±5 V instead of ±2 V
 	uint8_t glideTime = 1;    // glide over 1/4, 1/2 or a whole step
+	uint8_t recallAt = 0;     // snapshot recall: now, next step, next bar (a RecallAt)
 	bool unipolar = false, resetRecallsBuffer = false;
 };
 
@@ -91,6 +92,21 @@ inline json_t* bankToJson(const Bank& b) {
 	json_object_set_new(o, "prob", prob);
 	json_object_set_new(o, "ratchet", json_string(rat));
 	json_object_set_new(o, "glide", json_string(gl));
+	// Conditions, and locks as [param, value, param, value, ...] per step.
+	json_t* cond = json_array();
+	json_t* locks = json_array();
+	for (int i = 0; i < kBankSteps; i++) {
+		json_array_append_new(cond, json_integer(b.steps[i].cond));
+		json_t* l = json_array();
+		for (int k = 0; k < kLocks; k++)
+			if (b.steps[i].lockParam[k] != kNoLock) {
+				json_array_append_new(l, json_integer(b.steps[i].lockParam[k]));
+				json_array_append_new(l, json_integer(b.steps[i].lockVal[k]));
+			}
+		json_array_append_new(locks, l);
+	}
+	json_object_set_new(o, "cond", cond);
+	json_object_set_new(o, "locks", locks);
 	return o;
 }
 inline void bankFromJson(json_t* o, Bank& b) {
@@ -120,6 +136,26 @@ inline void bankFromJson(json_t* o, Bank& b) {
 		const char* s = json_string_value(g);
 		for (int i = 0; i < kBankSteps && s[i]; i++) b.steps[i].glide = s[i] == '1';
 	}
+	if (json_t* c = json_object_get(o, "cond"); json_is_array(c))
+		for (int i = 0; i < kBankSteps && i < int(json_array_size(c)); i++) getIntAt(c, i, b.steps[i].cond, 0, kCondCount - 1);
+	if (json_t* L = json_object_get(o, "locks"); json_is_array(L))
+		for (int i = 0; i < kBankSteps && i < int(json_array_size(L)); i++) {
+			json_t* l = json_array_get(L, size_t(i));
+			if (!json_is_array(l)) continue;
+			Step& st = b.steps[i];
+			for (int k = 0; k < kLocks; k++) st.lockParam[k] = kNoLock;
+			int k = 0;
+			for (size_t j = 0; j + 1 < json_array_size(l) && k < kLocks; j += 2) {
+				uint8_t p = kNoLock;
+				uint16_t v = 0;
+				getIntAt(l, int(j), p, 0, 254);
+				getIntAt(l, int(j + 1), v, 0, 65535);
+				if (p == kNoLock) continue;
+				st.lockParam[k] = p;
+				st.lockVal[k] = v;
+				k++;
+			}
+		}
 }
 inline json_t* slotToJson(const BufferSlot& b) {
 	json_t* j = json_object();
@@ -183,6 +219,7 @@ inline json_t* seqToJson(const SeqState& s) {
 		json_object_set_new(j, "pos", json_integer(h.pos));
 		json_object_set_new(j, "armed", json_boolean(h.armed));
 		json_object_set_new(j, "writeOffset", json_integer(h.writeOffset));
+		json_object_set_new(j, "loop", json_integer(h.loop));
 		json_array_append_new(heads, j);
 	}
 	json_object_set_new(o, "heads", heads);
@@ -205,6 +242,8 @@ inline json_t* seqToJson(const SeqState& s) {
 	json_object_set_new(rng, "probB", rngToJson(s.probRng[1]));
 	json_object_set_new(o, "rng", rng);
 	json_object_set_new(o, "frozen", json_boolean(s.frozen));
+	json_object_set_new(o, "pendingSnap", json_integer(s.pendingSnap));
+	json_object_set_new(o, "pendingAt", json_integer(int(s.pendingAt)));
 	json_t* ticks = json_array();
 	for (uint64_t t : s.ticks) json_array_append_new(ticks, u64(t));
 	json_object_set_new(o, "ticks", ticks);
@@ -230,6 +269,7 @@ inline bool seqFromJson(json_t* o, SeqState& s, std::string* warning = nullptr) 
 			getInt(h, "pos", s.heads[i].pos, 0, 31);
 			getBool(h, "armed", s.heads[i].armed);
 			getInt(h, "writeOffset", s.heads[i].writeOffset, 0, 31);
+			getInt(h, "loop", s.heads[i].loop, 0, 0x7fffffffL);
 		}
 	getInt(o, "scale", s.scale, 0, kScaleCount - 1);
 	getInt(o, "rootMidi", s.rootMidi, 0, 127);
@@ -260,6 +300,8 @@ inline bool seqFromJson(json_t* o, SeqState& s, std::string* warning = nullptr) 
 		}
 	}
 	getBool(o, "frozen", s.frozen);
+	getInt(o, "pendingSnap", s.pendingSnap, -1, kSnapshots - 1);
+	getInt(o, "pendingAt", s.pendingAt, 0, 2);
 	if (json_t* t = json_object_get(o, "ticks"); json_is_array(t))
 		for (int i = 0; i < 2 && i < int(json_array_size(t)); i++)
 			if (json_is_string(json_array_get(t, i))) s.ticks[i] = std::strtoull(json_string_value(json_array_get(t, i)), nullptr, 16);
@@ -283,6 +325,7 @@ inline json_t* menuToJson(const MenuSettings& m) {
 	json_object_set_new(o, "modRange", json_integer(int(m.modRange)));
 	json_object_set_new(o, "fullCvRange", json_boolean(m.fullCvRange));
 	json_object_set_new(o, "glideTime", json_integer(m.glideTime));
+	json_object_set_new(o, "recallAt", json_integer(m.recallAt));
 	json_object_set_new(o, "filterHp", json_boolean(m.filterHp));
 	json_object_set_new(o, "blendEqualPower", json_boolean(m.blendEqualPower));
 	json_object_set_new(o, "limiter", json_boolean(m.limiter));
@@ -313,6 +356,7 @@ inline void menuFromJson(json_t* o, MenuSettings& m) {
 	getInt(o, "modRange", m.modRange, 0, 2);
 	getBool(o, "fullCvRange", m.fullCvRange);
 	getInt(o, "glideTime", m.glideTime, 0, 2);
+	getInt(o, "recallAt", m.recallAt, 0, 2);
 	getBool(o, "filterHp", m.filterHp);
 	getBool(o, "blendEqualPower", m.blendEqualPower);
 	getBool(o, "limiter", m.limiter);

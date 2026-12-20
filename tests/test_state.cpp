@@ -69,8 +69,18 @@ int main() {
 		st.glide = (i % 2) == 0;
 		q.setStep(0, i, st);
 	}
+	q.setLock(0, 3, 16, 12345);
+	q.setLock(0, 3, 4, 65535);
+	q.setLock(1, 15, 0, 7);
+	{
+		Step st = q.s.banks[1].steps[5];
+		st.cond = Cond3of4;
+		q.setStep(1, 5, st);
+	}
 	q.snapshotSave(2);
 	q.snapshotSave(7);
+	q.s.pendingSnap = 7;
+	q.s.pendingAt = RecallAt::NextBar;
 	q.setFrozen(true);
 	q.setChain(true);
 	q.bitShift(1);
@@ -118,7 +128,14 @@ int main() {
 				extras &= sx.gate == sy.gate && sx.cv == sy.cv && sx.prob == sy.prob && sx.ratchet == sy.ratchet;
 			}
 		extras &= r.s.probRng[0].state == q.s.probRng[0].state && r.s.probRng[1].inc == q.s.probRng[1].inc;
-		check(extras, "SER-001 step probability, ratchets, glide, snapshots, FREEZE and the probability streams survive");
+		for (int k = 0; k < 2; k++)
+			for (int i = 0; i < kBankSteps; i++) {
+				const Step &x = q.s.banks[k].steps[i], &y = r.s.banks[k].steps[i];
+				extras &= x.cond == y.cond;
+				for (int l = 0; l < kLocks; l++) extras &= x.lockParam[l] == y.lockParam[l] && (x.lockParam[l] == kNoLock || x.lockVal[l] == y.lockVal[l]);
+			}
+		extras &= r.s.pendingSnap == 7 && r.s.pendingAt == RecallAt::NextBar && r.s.heads[1].loop == q.s.heads[1].loop && q.s.heads[1].loop > 0;
+		check(extras, "SER-001 step probability, ratchets, glide, conditions, locks, snapshots, a pending recall, loop counts, FREEZE and the probability streams survive");
 	}
 	json_decref(j2);
 	if (extra) json_decref(extra);

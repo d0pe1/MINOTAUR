@@ -25,6 +25,9 @@ behind each check: [LABYRINTH_REFERENCE.md](LABYRINTH_REFERENCE.md).
 | WS-002 | green (M5) | Ratchets: ×3 gives three triggers per step and three envelope hits; Classic ignores them; pending repeats are cancelled by the next clock. Live in Rack over RackMCP: steps ×1/×4/0 %/×1 gave exactly 1.5 triggers per clock |
 | WS-003 | green (M5) | Glide: the CV slides over the set share of the step, without glide it jumps |
 | WS-004 | green (M5) | setStep clamps; REVERSE swaps whole steps inside LENGTH (live: extras move with their steps); INVERT; DRIFT bounded; MUTATE ONCE 0 = no change; FREEZE stops CORRUPT, not BIT FLIP |
+| WS-006 | green (M5) | Conditions 1:2, 2:2, 3:4, First, Not first play exactly on their loops; RESET restarts the count; Classic ignores them. Live over RackMCP: 1:2 on a one-step sequence = 13 triggers for 26 clocks |
+| WS-007 | green (M5) | Locks: same parameter replaces, 8 per step, remove one / all, REVERSE carries them; saved and reloaded. Live: VOLUME locked to 0 gave exactly 0 V while the step kept triggering, the knob untouched; removing it brought the sound back on the next step |
+| WS-008 | green (M5) | Snapshot recall on the next bar waits for SEQ1 at step 1; next step lands on the next edge; stopped = at once; a pending recall is saved with the patch |
 | WS-005 | green (M5) | 8 snapshot slots save / recall (live: recall restored the pre-mutation steps), empty slot does nothing; undo content restores steps, FREEZE and slots without moving heads or RNG. Ctrl+Z in the Rack UI itself: not yet exercised live |
 | QTZ-001 | green (M1) | Range before quantizer; stored CV never overwritten |
 | QTZ-002 | green (M1) | 16 names in manual order; every output is the nearest note of its scale; exact ties go down; NaN → 0 V. Six interval maps are [EXT DEFAULT] (ledger §2.6) |
