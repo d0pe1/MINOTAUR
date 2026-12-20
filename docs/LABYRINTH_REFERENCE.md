@@ -17,6 +17,11 @@ Tags:
 Nothing here is decoded from firmware or circuits. Labyrinth-compatible means the same
 topology, controls and state transitions, not the same analog curves.
 
+**Scope.** This ledger describes the starting point and MINOTAUR's *Classic* modes. It is
+not MINOTAUR's target: where the hardware is limited, or the manual is silent, MINOTAUR's
+own modes (the default) design the better digital behaviour and offer it as an option. The
+[MEASURE] items below matter only for Classic mode.
+
 ## 1. Corrections to the implementation spec
 
 Reading the manual and its figures against IMPLEMENTATION_SPEC.md v0.1.0 found these. The

@@ -28,8 +28,17 @@ behind each check: [LABYRINTH_REFERENCE.md](LABYRINTH_REFERENCE.md).
 | CLK-002 | green (M1) | Held clock = one step; BIT FLIP held: LEVEL_AT_WRITE flips every step (ledger C1), EDGE flips once |
 | CLK-003 | green (M1) | MIDI Start/Stop/Continue; RESET + clock on one sample plays bit 1; RUN/STOP keeps position |
 | CLK-004 | green (M1) | Random tempo every 37 ms: steps = whole periods elapsed, no double steps |
-| DSP-001…012 | open | M2 (reference graph), M4 (engines) |
-| RT-001, RT-002 | open | M3 |
+| DSP-001 | green (M2) | `tests/test_voice.cpp`: PARALLEL, VCW>VCF, VCF>VCW feeds; a patched VCW IN / VCF IN overrides what ORDER feeds |
+| DSP-002 | green (M2) | EG2 opens both VCAs; a patched VCA CV breaks only its path; a patched FOLD breaks the EG1 normal; U MIX ring normal and unity channel 2 |
+| DSP-003 | green (M2) | Both sources OFF: zero oscillator samples computed, external audio still reaches the output |
+| DSP-004 | green (M2) | EXTERNAL slot at noon = the jack at unity (error 2e-7) |
+| DSP-005 | green (M2) | FM into an EXTERNAL slot 1 is flagged not applicable, audio unchanged |
+| DSP-006 | green (M2) | Thru-zero FM at 4x carrier deviation ends on the same phase as no FM over whole MOD periods; bounded |
+| DSP-007, 008, 010, 011 | open | M4 (modal, wavetable, graph feedback, alias metrics) |
+| DSP-009 | green (M2) | Clean/Analog/Worn x LP/BP/HP: sweeps at full resonance with ±10 V noise bursts stay finite and within ±6 V; Analog self-oscillates from silence |
+| DSP-012 | green (M2) | 1000 ORDER changes at random samples: largest step 0.46 V vs 0.42 V in steady playing (5 ms crossfade) |
+| RT-001 | open | M3 (instrumented process()) |
+| RT-002 | partial (M2) | Instrument at 48 kHz, 2x oversampling, sequencer running: 2.4 % (Clean) / 2.9 % (Analog) of one core; block-size and rate sweep in M3 |
 | SER-001, SER-003 | open | M3 (Rack JSON) |
 | SER-002 | partial (M1) | Golden sequencer trace pinned (`7364d790cc18d39c`, seed `0x4d494e4f`). Audio part: M2+. Pinned on Windows/MinGW; Linux check pending |
 | AGT-001, AGT-002 | open | M6 |
