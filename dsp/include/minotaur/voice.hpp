@@ -21,7 +21,48 @@ namespace minotaur {
 
 constexpr float kC4 = 261.6256f;
 
-enum class SourceKind : uint8_t { Off = 0, Internal = 1, External = 2 }; // M4 adds VA, WT, FM, Modal
+// Saved as integers: append only. Internal = the Labyrinth-style source (slot 1 sine, slot 2
+// triangle). Va = a virtual-analog oscillator with a selectable wave (M4a).
+enum class SourceKind : uint8_t { Off = 0, Internal = 1, External = 2, Va = 3 };
+constexpr int kSourceKinds = 4;
+// VA waves. Saw and pulse are band-limited with PolyBLEP; the triangle is continuous.
+enum class VaWave : uint8_t { Sine = 0, Triangle = 1, Saw = 2, Pulse = 3 };
+
+// PolyBLEP residual for one step of height H (as met moving forward) at phase position e,
+// for a phase that moved from a to b by dt this sample (|dt| < 0.5; dt < 0 under thru-zero FM,
+// when every step is met the other way round). The part after the edge is applied only when
+// the phase really crossed it this sample; the part before it predicts the next sample, so it
+// is applied only when `steady` (no FM on this slot: the prediction is exact). Without that,
+// a phase that turns back just short of an edge would get a correction for a step that never
+// comes (a 2 V spike).
+inline double blepEdge(double e, double H, double a, double b, double dt, bool steady) {
+	if (dt == 0.0) return 0.0;
+	const double adt = dt < 0.0 ? -dt : dt, Hd = dt < 0.0 ? -H : H;
+	auto wrap = [](double x) { return x - std::floor(x); };
+	// Distance travelled past the edge (if crossed) and distance still to go to it.
+	const double past = dt > 0.0 ? wrap(b - e) : wrap(e - b);
+	const double toGo = dt > 0.0 ? wrap(e - b) : wrap(b - e);
+	const bool crossed = past < adt && wrap(dt > 0.0 ? e - a : a - e) <= adt && !(a == b);
+	if (crossed) {
+		const double x = past / adt; // 0..1 after the edge
+		return Hd * 0.5 * (x + x - x * x - 1.0);
+	}
+	if (steady && toGo < adt && toGo > 0.0) {
+		const double x = -toGo / adt; // -1..0 before the edge
+		return Hd * 0.5 * (x * x + x + x + 1.0);
+	}
+	return 0.0;
+}
+// One VA sample: the phase went from a to ph by dt (may be negative under thru-zero FM).
+inline float vaSample(VaWave w, double a, double ph, double dt, float pw, bool steady) {
+	switch (w) {
+		case VaWave::Triangle: return 1.f - 4.f * std::fabs(float(ph) - 0.5f); // same phase as the classic MOD triangle
+		case VaWave::Saw: return float(2.0 * ph - 1.0 + blepEdge(0.0, -2.0, a, ph, dt, steady));
+		case VaWave::Pulse:
+			return float((ph < pw ? 1.0 : -1.0) + blepEdge(0.0, 2.0, a, ph, dt, steady) + blepEdge(pw, -2.0, a, ph, dt, steady));
+		default: return std::sin(6.2831853f * float(ph));
+	}
+}
 enum class Order : uint8_t { Parallel = 0, FoldThenFilter = 1, FilterThenFold = 2 };
 enum class SatModel : uint8_t { Soft = 0, Hard = 1, Asymmetric = 2, Clean = 3 };
 enum class FoldModel : uint8_t { Smooth = 0, Sharp = 1 };
@@ -57,7 +98,9 @@ inline float cvRangeScale(float k, bool full) {
 // Panel state. Knobs 0..1 unless noted; "amt" knobs marked bipolar are -1..1.
 struct VoiceParams {
 	SourceKind source[2] = {SourceKind::Internal, SourceKind::Internal};
-	float vcoFreq = 0.5f;               // vcoKnobHz(): 6.875 Hz .. 1760 Hz, noon 110 Hz
+	VaWave vaWave[2] = {VaWave::Saw, VaWave::Pulse}; // [EXT] the wave of a VA slot
+	float vaPw[2] = {0.5f, 0.5f};                   // [EXT] its pulse width, 0.05 .. 0.95
+	float vcoFreq = 0.5f;              // vcoKnobHz(): 6.875 Hz .. 1760 Hz, noon 110 Hz
 	float modFreq = 0.5f;               // modKnobHz(modRange)
 	ModRange modRange = ModRange::Audio; // [EXT]
 	float vcoEg1Amt = 0.f, modEg1Amt = 0.f; // bipolar, ±5 octaves at the ends
@@ -247,9 +290,12 @@ public:
 		const float f2 = clampHz(kC4 * std::exp2(clampV(v2)), srO);
 
 		const bool int1 = P.source[0] == SourceKind::Internal, int2 = P.source[1] == SourceKind::Internal;
+		const bool va1 = P.source[0] == SourceKind::Va, va2 = P.source[1] == SourceKind::Va;
+		const float pw1 = P.vaPw[0] < 0.05f ? 0.05f : (P.vaPw[0] > 0.95f ? 0.95f : P.vaPw[0]);
+		const float pw2 = P.vaPw[1] < 0.05f ? 0.05f : (P.vaPw[1] > 0.95f ? 0.95f : P.vaPw[1]);
 		const float fmD = clamp01(P.fmAmt);
 		// FM needs a phase-accumulating carrier: an external or silent slot 1 can't take it.
-		o.fmApplicable = fmD <= 0.f || int1;
+		o.fmApplicable = fmD <= 0.f || int1 || va1;
 		const float dev = fmD * fmD * (P.fmTracks ? 4.f * f1 : 2000.f); // Hz per unit of MOD
 		const bool syncEdge = syncSchmitt(in.syncGate);
 
@@ -302,11 +348,13 @@ public:
 		for (int k = 0; k < os; k++) {
 			// MOD VCO (slot 2): triangle, hard-synced by M VCO SYNC.
 			float s2 = 0.f;
-			if (int2) {
+			if (int2 || va2) {
 				if (syncEdge && k == 0) ph2 = 0.0;
-				ph2 += double(f2 * dto);
+				const double d2 = double(f2 * dto), a2 = ph2;
+				ph2 += d2;
 				ph2 -= std::floor(ph2);
-				s2 = 1.f - 4.f * std::fabs(float(ph2) - 0.5f); // -1 at phase 0, +1 at 0.5
+				s2 = int2 ? 1.f - 4.f * std::fabs(float(ph2) - 0.5f) // -1 at phase 0, +1 at 0.5
+				          : vaSample(P.vaWave[1], a2, ph2, d2, pw2, true);
 				if (amt > 0.f) s2 = an.vco(1, s2, amt, slewA);
 				o.sourceSamples = ++sourceCount;
 			} else if (P.source[1] == SourceKind::External) {
@@ -314,10 +362,11 @@ public:
 			}
 			// VCO (slot 1): sine with thru-zero FM, the phase increment may run backwards.
 			float s1 = 0.f;
-			if (int1) {
-				ph1 += double((f1 + dev * s2) * dto);
+			if (int1 || va1) {
+				const double d1 = double((f1 + dev * s2) * dto), a1 = ph1;
+				ph1 += d1;
 				ph1 -= std::floor(ph1);
-				s1 = std::sin(kTwoPi * float(ph1));
+				s1 = int1 ? std::sin(kTwoPi * float(ph1)) : vaSample(P.vaWave[0], a1, ph1, d1, pw1, dev == 0.f);
 				if (amt > 0.f) s1 = an.vco(0, s1, amt, slewA);
 				o.sourceSamples = ++sourceCount;
 			} else if (P.source[0] == SourceKind::External) {

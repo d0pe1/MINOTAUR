@@ -32,7 +32,8 @@ static bool sameMenu(const MenuSettings& a, const MenuSettings& b) {
 	return a.source[0] == b.source[0] && a.source[1] == b.source[1] && a.character == b.character && a.unitSeed == b.unitSeed &&
 	       a.oversample == b.oversample && a.sat == b.sat && a.foldModel == b.foldModel && a.fmTracks == b.fmTracks &&
 	       a.modRange == b.modRange && a.fullCvRange == b.fullCvRange && a.filterHp == b.filterHp && a.blendEqualPower == b.blendEqualPower && a.limiter == b.limiter &&
-	       a.unipolar == b.unipolar && a.resetRecallsBuffer == b.resetRecallsBuffer && a.glideTime == b.glideTime;
+	       a.unipolar == b.unipolar && a.resetRecallsBuffer == b.resetRecallsBuffer && a.glideTime == b.glideTime &&
+	       a.vaWave[0] == b.vaWave[0] && a.vaWave[1] == b.vaWave[1] && a.vaPw[0] == b.vaPw[0] && a.vaPw[1] == b.vaPw[1];
 }
 
 static bool sameFuture(Sequencer a, Sequencer b, int ticks) {
@@ -98,6 +99,9 @@ int main() {
 	m.limiter = false;
 	m.modRange = ModRange::Wide;
 	m.glideTime = 2;
+	m.source[1] = SourceKind::Va;
+	m.vaWave[0] = VaWave::Triangle;
+	m.vaPw[1] = 0.25f;
 
 	// SER-001: save -> load -> save is identical, and the loaded state has the same future.
 	json_t* j1 = patchToJson(q.s, m, nullptr);

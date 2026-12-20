@@ -31,6 +31,8 @@ struct MenuSettings {
 	bool fullCvRange = false; // CV RANGE knob reaches ±5 V instead of ±2 V
 	uint8_t glideTime = 1;    // glide over 1/4, 1/2 or a whole step
 	uint8_t recallAt = 0;     // snapshot recall: now, next step, next bar (a RecallAt)
+	VaWave vaWave[2] = {VaWave::Saw, VaWave::Pulse}; // the wave of a VA source slot
+	float vaPw[2] = {0.5f, 0.5f};                   // its pulse width
 	bool unipolar = false, resetRecallsBuffer = false;
 };
 
@@ -326,6 +328,8 @@ inline json_t* menuToJson(const MenuSettings& m) {
 	json_object_set_new(o, "fullCvRange", json_boolean(m.fullCvRange));
 	json_object_set_new(o, "glideTime", json_integer(m.glideTime));
 	json_object_set_new(o, "recallAt", json_integer(m.recallAt));
+	json_object_set_new(o, "vaWave", json_pack("[i,i]", int(m.vaWave[0]), int(m.vaWave[1])));
+	json_object_set_new(o, "vaPw", json_pack("[f,f]", double(m.vaPw[0]), double(m.vaPw[1])));
 	json_object_set_new(o, "filterHp", json_boolean(m.filterHp));
 	json_object_set_new(o, "blendEqualPower", json_boolean(m.blendEqualPower));
 	json_object_set_new(o, "limiter", json_boolean(m.limiter));
@@ -339,7 +343,7 @@ inline void menuFromJson(json_t* o, MenuSettings& m) {
 	if (json_t* src = json_object_get(o, "sources"); json_is_array(src))
 		for (int i = 0; i < 2 && i < int(json_array_size(src)); i++) {
 			json_t* v = json_array_get(src, i);
-			if (json_is_integer(v) && json_integer_value(v) >= 0 && json_integer_value(v) <= 2) m.source[i] = SourceKind(json_integer_value(v));
+			if (json_is_integer(v) && json_integer_value(v) >= 0 && json_integer_value(v) < kSourceKinds) m.source[i] = SourceKind(json_integer_value(v));
 		}
 	getInt(o, "character", m.character, 0, 2);
 	getInt(o, "unitSeed", m.unitSeed, 0, 0x7fffffffL);
@@ -357,6 +361,16 @@ inline void menuFromJson(json_t* o, MenuSettings& m) {
 	getBool(o, "fullCvRange", m.fullCvRange);
 	getInt(o, "glideTime", m.glideTime, 0, 2);
 	getInt(o, "recallAt", m.recallAt, 0, 2);
+	if (json_t* w = json_object_get(o, "vaWave"); json_is_array(w))
+		for (int i = 0; i < 2; i++) getIntAt(w, i, m.vaWave[i], 0, 3);
+	if (json_t* p = json_object_get(o, "vaPw"); json_is_array(p))
+		for (int i = 0; i < 2; i++) {
+			json_t* x = json_array_get(p, size_t(i));
+			if (json_is_number(x)) {
+				const double v = json_number_value(x);
+				if (v >= 0.05 && v <= 0.95) m.vaPw[i] = float(v);
+			}
+		}
 	getBool(o, "filterHp", m.filterHp);
 	getBool(o, "blendEqualPower", m.blendEqualPower);
 	getBool(o, "limiter", m.limiter);

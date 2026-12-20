@@ -25,7 +25,8 @@ being referenced; no Moog code, firmware, circuits or artwork are used.
 | M2 signal graph + CHARACTER | done: `voice.hpp`, `instrument.hpp`, 40 checks green, ~2.5 % of a core |
 | M3 VCV module | done: 52 HP panel, clickable step grid, 50 params / 25 inputs / 15 outputs, saves and reloads exactly; checked in Rack Pro 2.6.6 (sandbox) |
 | M5 workstation | done: per-step probability, ratchets, glide, conditions, up to 8 parameter locks; step editor; freeze, mutate, reverse, invert, drift; 8 snapshots with recall now / next step / next bar; undo |
-| M4 engines · M6 agent/live | open |
+| M4 engines | VA done (sine, triangle, PolyBLEP saw and pulse with PWM, thru-zero safe); wavetable, FM, modal next |
+| M6 agent/live | open |
 
 ![MINOTAUR panel](docs/img/panel.png)
 
@@ -108,7 +109,9 @@ Tools: [tools/tools.md](tools/tools.md).
   clear and recall is one **Ctrl+Z** undo step; undo restores the sequence without moving
   the play heads.
 - **Right-click**: sequencer mode (MINOTAUR / Classic), BIT FLIP jack behaviour, unipolar
-  CV, sources (Off / Internal / External), CHARACTER (Clean / Analog / Worn), a new analog
+  CV, sources (Off / Internal / External / **VA**: sine, triangle, band-limited saw or pulse
+  with pulse width, per slot; thru-zero FM still works on a VA slot 1), CHARACTER (Clean /
+  Analog / Worn), a new analog
   unit, oversampling, mixer curve, folder model, FM tracking, MOD range, full CV range,
   filter on to high-pass, equal-power blend, limiter, clear, reseed.
 - **Factory presets** (right-click → Preset): 01 Bass line, 02 Folded lead, 03 FM bells, 04 Noise

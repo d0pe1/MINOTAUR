@@ -432,7 +432,82 @@ static void testKnobMaps() {
 	      "CV RANGE: full knob = ±2 V by default, ±5 V with full range");
 }
 
+// Single-frequency DFT magnitude (Goertzel) of x at f Hz.
+static double tone(const std::vector<double>& x, double f, double sr) {
+	const double w = 2.0 * 3.14159265358979 * f / sr, c = 2.0 * std::cos(w);
+	double s1 = 0, s2 = 0;
+	for (double v : x) {
+		const double s0 = v + c * s1 - s2;
+		s2 = s1;
+		s1 = s0;
+	}
+	return std::sqrt(s1 * s1 + s2 * s2 - c * s1 * s2) / double(x.size());
+}
+
+// M4a: the VA source.
+static void testVa() {
+	std::printf("\n-- VA source --\n");
+	VoiceParams P;
+	P.oversample = 1;
+	P.vcoFreq = 0.45f;
+	auto vco = [](const std::vector<VoiceOut>& o) {
+		std::vector<double> x;
+		for (auto& f : o) x.push_back(f.vco);
+		return x;
+	};
+	auto a = render(P, 4800);
+	VoiceParams V = P;
+	V.source[0] = SourceKind::Va;
+	V.vaWave[0] = VaWave::Sine;
+	auto b = render(V, 4800);
+	double d = 0;
+	for (int i = 0; i < 4800; i++) d = std::fmax(d, std::fabs(a[i].vco - b[i].vco));
+	check(d < 1e-4, "VA sine is the classic sine", d, 1e-4);
+
+	// Saw at f0 = 3517 Hz, no oversampling: harmonic 7 (24619 Hz) folds to 23381 Hz. PolyBLEP
+	// must keep that alias far under a naive saw's.
+	const double f0 = 3517.0;
+	V.vaWave[0] = VaWave::Saw;
+	V.vcoFreq = float(std::log2(f0 / 6.875) / 8.0);
+	auto saw = vco(render(V, 48000));
+	std::vector<double> naive(48000);
+	double ph = 0.0;
+	const double f = 6.875 * std::exp2(8.0 * double(V.vcoFreq));
+	for (int i = 0; i < 48000; i++) {
+		ph += f / SR;
+		ph -= std::floor(ph);
+		naive[i] = 5.0 * (2.0 * ph - 1.0);
+	}
+	const double alias = 48000.0 - 7.0 * f, fund = tone(saw, f, SR);
+	const double blepDb = 20 * std::log10(tone(saw, alias, SR) / fund), naiveDb = 20 * std::log10(tone(naive, alias, SR) / tone(naive, f, SR));
+	check(blepDb < naiveDb - 10.0, "VA saw: the folded 7th harmonic is >10 dB under a naive saw's", blepDb, naiveDb);
+
+	V.vcoFreq = 0.45f;
+	V.vaWave[0] = VaWave::Pulse;
+	V.vaPw[0] = 0.5f;
+	auto pul = vco(render(V, 48000));
+	double mean = 0, peak = 0;
+	for (double v : pul) {
+		mean += v / double(pul.size());
+		peak = std::fmax(peak, std::fabs(v));
+	}
+	check(std::fabs(mean) < 0.05 && peak < 6.5, "VA pulse 50 %: no DC, bounded", mean, peak);
+	V.vaPw[0] = 0.1f;
+	auto narrow = vco(render(V, 48000));
+	double m2 = 0;
+	for (double v : narrow) m2 += v / double(narrow.size());
+	check(m2 < -3.0, "VA pulse 10 %: mostly low (mean about -4 V)", m2, -4.0);
+
+	V.vaWave[0] = VaWave::Saw;
+	V.fmAmt = 1.f;
+	V.modLvl = 0.f;
+	auto fm = render(V, 48000);
+	check(allFinite(fm) && maxAbs(fm, &VoiceOut::vco) < 6.5 && fm.back().fmApplicable, "VA saw takes thru-zero FM, finite and bounded",
+	      maxAbs(fm, &VoiceOut::vco), double(fm.back().fmApplicable));
+}
+
 int main() {
+	testVa();
 	testKnobMaps();
 	testGraph();
 	testNormals();

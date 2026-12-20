@@ -888,6 +888,29 @@ struct DynLabel : PanelLabel {
 
 } // namespace
 
+// A VA slot's pulse width (a plain setting, read by the audio thread per sample).
+struct PulseWidthQuantity : Quantity {
+	float* pw = nullptr;
+	void setValue(float x) override { *pw = clamp(x, 0.05f, 0.95f); }
+	float getValue() override { return *pw; }
+	float getMinValue() override { return 0.05f; }
+	float getMaxValue() override { return 0.95f; }
+	float getDefaultValue() override { return 0.5f; }
+	std::string getLabel() override { return "Pulse width"; }
+	std::string getUnit() override { return " %"; }
+	float getDisplayValue() override { return *pw * 100.f; }
+	void setDisplayValue(float v) override { setValue(v / 100.f); }
+};
+struct PulseWidthSlider : ui::Slider {
+	explicit PulseWidthSlider(float* pw) {
+		auto* q = new PulseWidthQuantity;
+		q->pw = pw;
+		quantity = q;
+		box.size.x = 200.f;
+	}
+	~PulseWidthSlider() override { delete quantity; }
+};
+
 // One edit in Rack's undo history: the sequence content before and after it.
 struct ContentAction : history::ModuleAction {
 	Op op = Op::SetStep;
@@ -1160,11 +1183,22 @@ struct MinotaurWidget : ModuleWidget {
 		                                      [=]() { return int(m->menu.glideTime); }, [=](int i) { m->menu.glideTime = uint8_t(i); }));
 
 		menu->addChild(new MenuSeparator);
-		static const std::vector<std::string> kSrc = {"Off (nothing computed)", "Internal oscillator", "External (EXT jack)"};
-		menu->addChild(createIndexSubmenuItem("Source 1 (VCO)", kSrc, [=]() { return int(m->menu.source[0]); },
-		                                      [=](int i) { m->menu.source[0] = SourceKind(i); }));
-		menu->addChild(createIndexSubmenuItem("Source 2 (MOD)", kSrc, [=]() { return int(m->menu.source[1]); },
-		                                      [=](int i) { m->menu.source[1] = SourceKind(i); }));
+		// Index = SourceKind value (saved as such): keep the order.
+		static const std::vector<std::string> kSrc1 = {"Off (nothing computed)", "Internal oscillator (sine)", "External (EXT jack)",
+		                                               "VA oscillator (wave below)"};
+		static const std::vector<std::string> kSrc2 = {"Off (nothing computed)", "Internal oscillator (triangle)", "External (EXT jack)",
+		                                               "VA oscillator (wave below)"};
+		static const std::vector<std::string> kWaves = {"Sine", "Triangle", "Saw", "Pulse"};
+		for (int s = 0; s < 2; s++) {
+			menu->addChild(createIndexSubmenuItem(s == 0 ? "Source 1 (VCO)" : "Source 2 (MOD)", s == 0 ? kSrc1 : kSrc2,
+			                                      [=]() { return int(m->menu.source[s]); }, [=](int i) { m->menu.source[s] = SourceKind(i); }));
+			menu->addChild(createSubmenuItem(string::f("Source %d VA", s + 1), m->menu.source[s] == SourceKind::Va ? "" : "not selected",
+			                                 [=](Menu* sm) {
+				                                 sm->addChild(createIndexSubmenuItem("Wave", kWaves, [=]() { return int(m->menu.vaWave[s]); },
+				                                                                     [=](int i) { m->menu.vaWave[s] = VaWave(i); }));
+				                                 sm->addChild(new PulseWidthSlider(&m->menu.vaPw[s]));
+			                                 }));
+		}
 		menu->addChild(createIndexSubmenuItem("Character", {"Clean (exact)", "Analog", "Worn"}, [=]() { return int(m->menu.character); },
 		                                      [=](int i) { m->menu.character = Character(i); }));
 		menu->addChild(createMenuItem("New analog unit (other tolerances)", "", [=]() { m->menu.unitSeed = uint32_t(random::u32() & 0x7fffffff); }));
