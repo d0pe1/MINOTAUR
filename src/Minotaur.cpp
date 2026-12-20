@@ -1,0 +1,752 @@
+// MINOTAUR module: the headless instrument (dsp/include/minotaur) behind a Rack panel.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Threads: knobs and buttons are read in process() (audio thread). The step grid and the
+// right-click actions that change sequencer structure go through a small lock-free command
+// queue and are applied at a sample boundary (spec §12.1). Plain menu flags are read per
+// sample. Param, input and output IDs are append-only: never reorder them.
+#include "plugin.hpp"
+#include "state_json.hpp"
+
+#include <atomic>
+
+using namespace minotaur;
+
+namespace {
+
+constexpr float kTempoMinHz = 0.5f, kTempoRatio = 80.f; // 0.5 .. 40 steps/s
+constexpr float kTempoDefault = 0.6327f;                // 8 steps/s = 120 BPM in 16ths
+
+struct ScaleQuantity : ParamQuantity {
+	std::string getDisplayValueString() override {
+		int i = int(std::round(getValue()));
+		return (i >= 0 && i < kScaleCount) ? kScales[i].name : "?";
+	}
+};
+
+enum class Op : uint8_t { Toggle, SetMode, Clear, Reseed, Reset, BufferSave, BufferRecall, RotateReset, WriteReset, ChainSnap };
+struct Cmd {
+	Op op;
+	uint8_t a = 0, b = 0;
+	uint64_t v = 0;
+};
+
+} // namespace
+
+struct Minotaur : Module {
+	enum ParamId {
+		VCO_FREQ_PARAM, VCO_EG_PARAM, VCO_SEQ_PARAM, MOD_FREQ_PARAM, MOD_EG_PARAM, MOD_SEQ_PARAM, FM_PARAM,
+		VCO_LVL_PARAM, MOD_LVL_PARAM, RING_LVL_PARAM, NOISE_LVL_PARAM, NOISE_TONE_PARAM,
+		FOLD_PARAM, FOLD_EG_PARAM, FOLD_SEQ_PARAM, BIAS_PARAM,
+		CUTOFF_PARAM, CUTOFF_EG_PARAM, CUTOFF_SEQ_PARAM, RES_PARAM, FILTER_MODE_PARAM,
+		ORDER_PARAM, BLEND_PARAM, VOLUME_PARAM, UMIX_LVL_PARAM, EG1_DECAY_PARAM, EG2_DECAY_PARAM, EG_MIX_PARAM,
+		CORRUPT1_PARAM, CORRUPT2_PARAM, RANGE1_PARAM, RANGE2_PARAM, LENGTH1_PARAM, LENGTH2_PARAM, WOFS1_PARAM, WOFS2_PARAM,
+		FLIP1_PARAM, FLIP2_PARAM, SHIFT1_PARAM, SHIFT2_PARAM,
+		TEMPO_PARAM, RUN_PARAM, RESET_PARAM, ADVANCE_PARAM, CHAIN_PARAM, SAVE_PARAM, RECALL_PARAM, TRIGGER_PARAM,
+		SCALE_PARAM, ROOT_PARAM,
+		PARAMS_LEN
+	};
+	enum InputId {
+		CLOCK1_INPUT, CLOCK2_INPUT, RESET_INPUT, RUN_INPUT, FLIP1_INPUT, FLIP2_INPUT, CORRUPT1_INPUT, CORRUPT2_INPUT,
+		ROOT_INPUT, TRIGGER_INPUT, EG2_TRIG_INPUT, VCO_VOCT_INPUT, MOD_VOCT_INPUT, SYNC_INPUT, EXT1_INPUT, EXT2_INPUT,
+		BLEND_INPUT, FOLD_INPUT, CUTOFF_INPUT, VCW_VCA_INPUT, VCF_VCA_INPUT, VCW_IN_INPUT, VCF_IN_INPUT, UMIX1_INPUT,
+		UMIX2_INPUT,
+		INPUTS_LEN
+	};
+	enum OutputId {
+		SEQ1_CV_OUTPUT, SEQ1_TRIG_OUTPUT, SEQ2_CV_OUTPUT, SEQ2_TRIG_OUTPUT, CLOCK_OUTPUT, EG1_OUTPUT, EG2_OUTPUT,
+		VCO_OUTPUT, MOD_OUTPUT, NOISE_OUTPUT, MIXER_OUTPUT, VCW_OUTPUT, VCF_OUTPUT, UMIX_OUTPUT, MAIN_OUTPUT,
+		OUTPUTS_LEN
+	};
+	enum LightId { RUN_LIGHT, CHAIN_LIGHT, LIGHTS_LEN };
+
+	Instrument inst;
+	MenuSettings menu;
+	json_t* extraJson = nullptr; // unknown keys from a newer version, written back unchanged
+	std::string loadWarning;
+
+	// What the panel draws, refreshed every 64 samples. A torn read costs one frame.
+	struct Display {
+		bool gate[2][kBankSteps] = {};
+		float cv[2][kBankSteps] = {};
+		int len[2] = {8, 8};
+		int play[2] = {0, 0}, write[2] = {0, 0}; // addresses in each head's space
+		bool chained = false, running = false, classic = false;
+		bool trig[2] = {false, false};
+	} disp;
+
+	Minotaur() : inst(random::u64(), 48000.f) {
+		config(PARAMS_LEN, INPUTS_LEN, OUTPUTS_LEN, LIGHTS_LEN);
+		configParam(VCO_FREQ_PARAM, 0.f, 1.f, 0.5f, "VCO frequency", " Hz", 250.f, 20.f);
+		configParam(VCO_EG_PARAM, -1.f, 1.f, 0.f, "VCO EG1 amount", " %", 0.f, 100.f);
+		configParam(VCO_SEQ_PARAM, 0.f, 1.f, 0.f, "VCO SEQ1 amount (full = 1 V/oct, quantized)", " %", 0.f, 100.f);
+		configParam(MOD_FREQ_PARAM, 0.f, 1.f, 0.5f, "MOD frequency", " Hz", 26000.f, 0.05f);
+		configParam(MOD_EG_PARAM, -1.f, 1.f, 0.f, "MOD EG1 amount", " %", 0.f, 100.f);
+		configParam(MOD_SEQ_PARAM, 0.f, 1.f, 0.f, "MOD SEQ2 amount (full = 1 V/oct, quantized)", " %", 0.f, 100.f);
+		configParam(FM_PARAM, 0.f, 1.f, 0.f, "MOD -> VCO thru-zero FM", " %", 0.f, 100.f);
+		configParam(VCO_LVL_PARAM, 0.f, 1.f, 0.5f, "VCO level (overdrives above noon)", " %", 0.f, 100.f);
+		configParam(MOD_LVL_PARAM, 0.f, 1.f, 0.f, "MOD level (overdrives above noon)", " %", 0.f, 100.f);
+		configParam(RING_LVL_PARAM, 0.f, 1.f, 0.f, "Ring level (never overdrives)", " %", 0.f, 100.f);
+		configParam(NOISE_LVL_PARAM, 0.f, 1.f, 0.f, "Noise level (overdrives above noon)", " %", 0.f, 100.f);
+		configParam(NOISE_TONE_PARAM, 0.f, 1.f, 0.5f, "Noise tone (dark / bright)", " %", 0.f, 100.f);
+		configParam(FOLD_PARAM, 0.f, 1.f, 0.f, "VCW fold", " %", 0.f, 100.f);
+		configParam(FOLD_EG_PARAM, -1.f, 1.f, 0.f, "VCW EG1 / FOLD CV amount", " %", 0.f, 100.f);
+		configParam(FOLD_SEQ_PARAM, 0.f, 1.f, 0.f, "VCW SEQ1 amount", " %", 0.f, 100.f);
+		configParam(BIAS_PARAM, -1.f, 1.f, 0.f, "VCW bias", " %", 0.f, 100.f);
+		configParam(CUTOFF_PARAM, 0.f, 1.f, 1.f, "VCF cutoff", " Hz", 1000.f, 20.f);
+		configParam(CUTOFF_EG_PARAM, -1.f, 1.f, 0.f, "VCF EG1 / CUTOFF CV amount", " %", 0.f, 100.f);
+		configParam(CUTOFF_SEQ_PARAM, 0.f, 1.f, 0.f, "VCF SEQ2 amount (full = 1 oct/V)", " %", 0.f, 100.f);
+		configParam(RES_PARAM, 0.f, 1.f, 0.f, "Resonance", " %", 0.f, 100.f);
+		configParam(FILTER_MODE_PARAM, 0.f, 1.f, 0.f, "Filter mode (LP / BP, or LP / BP / HP: right-click)", " %", 0.f, 100.f);
+		configSwitch(ORDER_PARAM, 0.f, 2.f, 1.f, "Order", {"VCW > VCF", "Parallel", "VCF > VCW"});
+		configParam(BLEND_PARAM, 0.f, 1.f, 0.5f, "Blend (VCW path / VCF path)", " %", 0.f, 100.f);
+		configParam(VOLUME_PARAM, 0.f, 1.f, 0.8f, "Volume", " %", 0.f, 100.f);
+		configParam(UMIX_LVL_PARAM, 0.f, 1.f, 0.5f, "U MIX 1 level", " %", 0.f, 100.f);
+		configParam(EG1_DECAY_PARAM, 0.f, 1.f, 0.3f, "EG1 decay", " s", 800.f, 0.01f);
+		configParam(EG2_DECAY_PARAM, 0.f, 1.f, 0.4f, "EG2 (VCA) decay", " s", 800.f, 0.01f);
+		configParam(EG_MIX_PARAM, 0.f, 1.f, 0.5f, "EG trigger mix (SEQ1 / SEQ2)", " %", 0.f, 100.f);
+		for (int h = 0; h < 2; h++) {
+			configParam(CORRUPT1_PARAM + h, 0.f, 1.f, 0.f, string::f("SEQ%d corrupt", h + 1), " %", 0.f, 100.f);
+			configParam(RANGE1_PARAM + h, 0.f, 1.f, 0.f, string::f("SEQ%d CV range", h + 1), " %", 0.f, 100.f);
+			configParam(LENGTH1_PARAM + h, 1.f, 16.f, 8.f, string::f("SEQ%d length", h + 1), " steps")->snapEnabled = true;
+			configParam(WOFS1_PARAM + h, 0.f, 15.f, 0.f, string::f("SEQ%d write head offset", h + 1), " steps")->snapEnabled = true;
+			configButton(FLIP1_PARAM + h, string::f("SEQ%d bit flip (at the write head)", h + 1));
+			configButton(SHIFT1_PARAM + h, h == 0 ? "SEQ1 bit shift (rotate)" : "SEQ2 bit shift (rotate; chained: move SEQ2's play head)");
+		}
+		configParam(TEMPO_PARAM, 0.f, 1.f, kTempoDefault, "Tempo (16ths)", " BPM", kTempoRatio, kTempoMinHz * 15.f);
+		configSwitch(RUN_PARAM, 0.f, 1.f, 0.f, "Run", {"Stopped", "Running"});
+		configButton(RESET_PARAM, "Reset (play heads to step 1)");
+		configButton(ADVANCE_PARAM, "Advance (while stopped)");
+		configSwitch(CHAIN_PARAM, 0.f, 1.f, 0.f, "Chain (both heads share one memory)", {"Off", "On"});
+		configButton(SAVE_PARAM, "Buffer save");
+		configButton(RECALL_PARAM, "Buffer recall");
+		configButton(TRIGGER_PARAM, "Trigger both envelopes");
+		configParam<ScaleQuantity>(SCALE_PARAM, 0.f, float(kScaleCount - 1), float(kScaleMajor), "Quantizer")->snapEnabled = true;
+		configParam(ROOT_PARAM, -12.f, 12.f, 0.f, "Root transpose", " semitones")->snapEnabled = true;
+
+		configInput(CLOCK1_INPUT, "SEQ1 clock");
+		configInput(CLOCK2_INPUT, "SEQ2 clock (normalled to SEQ1's)");
+		configInput(RESET_INPUT, "Reset");
+		configInput(RUN_INPUT, "Run gate (overrides the RUN button)");
+		configInput(FLIP1_INPUT, "SEQ1 bit flip (high at a step = flip)");
+		configInput(FLIP2_INPUT, "SEQ2 bit flip (high at a step = flip)");
+		configInput(CORRUPT1_INPUT, "SEQ1 corrupt CV (10 V = full)");
+		configInput(CORRUPT2_INPUT, "SEQ2 corrupt CV (10 V = full)");
+		configInput(ROOT_INPUT, "Root transpose 1 V/oct (rounded to semitones)");
+		configInput(TRIGGER_INPUT, "Trigger both envelopes");
+		configInput(EG2_TRIG_INPUT, "EG2 trigger (takes EG2 off the common triggers)");
+		configInput(VCO_VOCT_INPUT, "VCO 1 V/oct");
+		configInput(MOD_VOCT_INPUT, "MOD 1 V/oct");
+		configInput(SYNC_INPUT, "MOD sync");
+		configInput(EXT1_INPUT, "Source 1 external audio (right-click: source 1 External)");
+		configInput(EXT2_INPUT, "Source 2 external audio (right-click: source 2 External)");
+		configInput(BLEND_INPUT, "Blend CV (5 V = full swing)");
+		configInput(FOLD_INPUT, "Fold CV (replaces EG1 on the EG1/CV knob)");
+		configInput(CUTOFF_INPUT, "Cutoff CV (replaces EG1 on the EG1/CV knob)");
+		configInput(VCW_VCA_INPUT, "VCW VCA CV 0-8 V (replaces EG2)");
+		configInput(VCF_VCA_INPUT, "VCF VCA CV 0-8 V (replaces EG2)");
+		configInput(VCW_IN_INPUT, "VCW audio in (replaces what ORDER feeds it)");
+		configInput(VCF_IN_INPUT, "VCF audio in (replaces what ORDER feeds it)");
+		configInput(UMIX1_INPUT, "U MIX 1 (replaces the ring modulator)");
+		configInput(UMIX2_INPUT, "U MIX 2 (unity)");
+
+		configOutput(SEQ1_CV_OUTPUT, "SEQ1 CV");
+		configOutput(SEQ1_TRIG_OUTPUT, "SEQ1 trigger");
+		configOutput(SEQ2_CV_OUTPUT, "SEQ2 CV");
+		configOutput(SEQ2_TRIG_OUTPUT, "SEQ2 trigger");
+		configOutput(CLOCK_OUTPUT, "Clock");
+		configOutput(EG1_OUTPUT, "EG1 (0-8 V)");
+		configOutput(EG2_OUTPUT, "EG2 (0-8 V)");
+		configOutput(VCO_OUTPUT, "VCO");
+		configOutput(MOD_OUTPUT, "MOD");
+		configOutput(NOISE_OUTPUT, "Noise");
+		configOutput(MIXER_OUTPUT, "Mixer");
+		configOutput(VCW_OUTPUT, "VCW (before its VCA)");
+		configOutput(VCF_OUTPUT, "VCF (before its VCA)");
+		configOutput(UMIX_OUTPUT, "U MIX 1+2");
+		configOutput(MAIN_OUTPUT, "Main");
+		configBypass(EXT1_INPUT, MAIN_OUTPUT);
+		menu.unitSeed = uint32_t(random::u32() & 0x7fffffff);
+		lastLen[0] = lastLen[1] = 8;
+	}
+	~Minotaur() override {
+		if (extraJson) json_decref(extraJson);
+	}
+
+	// ---- UI -> audio commands (single producer: the UI thread) ----------------------
+	void push(Cmd c) {
+		uint32_t h = qHead.load(std::memory_order_relaxed);
+		if (h - qTail.load(std::memory_order_acquire) >= kQueue) return; // full: drop the click
+		queue[h % kQueue] = c;
+		qHead.store(h + 1, std::memory_order_release);
+	}
+
+	void onSampleRateChange(const SampleRateChangeEvent& e) override { inst.setSampleRate(e.sampleRate); }
+
+	void onReset(const ResetEvent& e) override {
+		Module::onReset(e);
+		Sequencer& q = inst.engine.seq;
+		q = Sequencer(random::u64());
+		q.setMode(SeqMode::Minotaur16);
+		menu = MenuSettings();
+		menu.unitSeed = uint32_t(random::u32() & 0x7fffffff);
+		lastLen[0] = lastLen[1] = 8;
+	}
+
+	void process(const ProcessArgs& args) override {
+		Sequencer& q = inst.engine.seq;
+		applyCommands();
+
+		// Buttons.
+		for (int h = 0; h < 2; h++) {
+			if (flipBtn[h].process(params[FLIP1_PARAM + h].getValue() > 0.f)) q.bitFlipButton(h);
+			if (shiftBtn[h].process(params[SHIFT1_PARAM + h].getValue() > 0.f)) q.bitShift(h);
+		}
+		if (resetBtn.process(params[RESET_PARAM].getValue() > 0.f)) q.reset();
+		if (advanceBtn.process(params[ADVANCE_PARAM].getValue() > 0.f)) q.advance();
+		if (saveBtn.process(params[SAVE_PARAM].getValue() > 0.f)) q.bufferSave();
+		if (recallBtn.process(params[RECALL_PARAM].getValue() > 0.f)) q.bufferRecall();
+		const bool chainWanted = params[CHAIN_PARAM].getValue() > 0.5f;
+		if (chainWanted != isChained(q.s.mode)) q.setChain(chainWanted);
+		if (inputs[RUN_INPUT].isConnected()) {
+			runIn.process(inputs[RUN_INPUT].getVoltage());
+			q.setRunning(runIn.high);
+		} else {
+			q.setRunning(params[RUN_PARAM].getValue() > 0.5f);
+		}
+
+		// Knobs that are also sequencer state: a turned knob wins; a change from the
+		// sequencer (BUFFER recall, a loaded patch) moves the knob.
+		for (int h = 0; h < 2; h++) {
+			int L = int(std::round(params[LENGTH1_PARAM + h].getValue()));
+			if (L != lastLen[h]) {
+				q.setLength(h, L);
+				lastLen[h] = L;
+			} else if (q.s.banks[h].length != L) {
+				params[LENGTH1_PARAM + h].setValue(q.s.banks[h].length);
+				lastLen[h] = q.s.banks[h].length;
+			}
+			int W = int(std::round(params[WOFS1_PARAM + h].getValue()));
+			if (W != lastWofs[h]) {
+				q.s.heads[h].writeOffset = uint8_t(W % q.activeLen(h));
+				lastWofs[h] = W;
+			} else if (q.s.heads[h].writeOffset != W % q.activeLen(h)) {
+				params[WOFS1_PARAM + h].setValue(q.s.heads[h].writeOffset);
+				lastWofs[h] = q.s.heads[h].writeOffset;
+			}
+		}
+		int sc = int(std::round(params[SCALE_PARAM].getValue()));
+		if (sc != lastScale) {
+			q.s.scale = uint8_t(sc);
+			lastScale = sc;
+		} else if (q.s.scale != sc) {
+			params[SCALE_PARAM].setValue(q.s.scale);
+			lastScale = q.s.scale;
+		}
+		int root = 60 + int(std::round(params[ROOT_PARAM].getValue())) + int(std::round(inputs[ROOT_INPUT].getVoltage() * 12.f));
+		q.s.rootMidi = uint8_t(clamp(root, 0, 127));
+
+		// Sequencer engine parameters.
+		SeqParams& sp = inst.seqParams;
+		sp.tempoHz = kTempoMinHz * std::pow(kTempoRatio, params[TEMPO_PARAM].getValue());
+		for (int h = 0; h < 2; h++) {
+			sp.corrupt[h] = clamp(params[CORRUPT1_PARAM + h].getValue() + inputs[CORRUPT1_INPUT + h].getVoltage() / 10.f, 0.f, 1.f);
+			sp.range[h] = params[RANGE1_PARAM + h].getValue();
+		}
+		sp.egTrigMix = params[EG_MIX_PARAM].getValue();
+		sp.unipolar = menu.unipolar;
+		sp.resetRecallsBuffer = menu.resetRecallsBuffer;
+
+		// Voice parameters.
+		VoiceParams& vp = inst.voiceParams;
+		vp.source[0] = menu.source[0];
+		vp.source[1] = menu.source[1];
+		vp.vcoFreq = params[VCO_FREQ_PARAM].getValue();
+		vp.vcoEg1Amt = params[VCO_EG_PARAM].getValue();
+		vp.vcoSeqAmt = params[VCO_SEQ_PARAM].getValue();
+		vp.modFreq = params[MOD_FREQ_PARAM].getValue();
+		vp.modEg1Amt = params[MOD_EG_PARAM].getValue();
+		vp.modSeqAmt = params[MOD_SEQ_PARAM].getValue();
+		vp.modWide = menu.modWide;
+		vp.fmAmt = params[FM_PARAM].getValue();
+		vp.fmTracks = menu.fmTracks;
+		vp.vcoLvl = params[VCO_LVL_PARAM].getValue();
+		vp.modLvl = params[MOD_LVL_PARAM].getValue();
+		vp.ringLvl = params[RING_LVL_PARAM].getValue();
+		vp.noiseLvl = params[NOISE_LVL_PARAM].getValue();
+		vp.noiseTone = params[NOISE_TONE_PARAM].getValue();
+		vp.sat = menu.sat;
+		vp.fold = params[FOLD_PARAM].getValue();
+		vp.foldEgAmt = params[FOLD_EG_PARAM].getValue();
+		vp.foldSeqAmt = params[FOLD_SEQ_PARAM].getValue();
+		vp.bias = params[BIAS_PARAM].getValue();
+		vp.foldModel = menu.foldModel;
+		vp.cutoff = params[CUTOFF_PARAM].getValue();
+		vp.cutoffEgAmt = params[CUTOFF_EG_PARAM].getValue();
+		vp.cutoffSeqAmt = params[CUTOFF_SEQ_PARAM].getValue();
+		vp.resonance = params[RES_PARAM].getValue();
+		vp.filterMode = params[FILTER_MODE_PARAM].getValue();
+		vp.filterHp = menu.filterHp;
+		static const Order kOrder[3] = {Order::FoldThenFilter, Order::Parallel, Order::FilterThenFold};
+		vp.order = kOrder[clamp(int(std::round(params[ORDER_PARAM].getValue())), 0, 2)];
+		vp.blend = params[BLEND_PARAM].getValue();
+		vp.blendEqualPower = menu.blendEqualPower;
+		vp.volume = params[VOLUME_PARAM].getValue();
+		vp.uMix1Lvl = params[UMIX_LVL_PARAM].getValue();
+		vp.eg1Decay = params[EG1_DECAY_PARAM].getValue();
+		vp.eg2Decay = params[EG2_DECAY_PARAM].getValue();
+		vp.character = menu.character;
+		vp.seed = menu.unitSeed;
+		vp.oversample = menu.oversample;
+		vp.limiter = menu.limiter;
+
+		// Jacks.
+		InstrumentIn in;
+		for (int h = 0; h < 2; h++) {
+			in.seq.clockPatched[h] = inputs[CLOCK1_INPUT + h].isConnected();
+			in.seq.clock[h] = inputs[CLOCK1_INPUT + h].getVoltage();
+			in.seq.flip[h] = inputs[FLIP1_INPUT + h].getVoltage();
+		}
+		in.seq.reset = inputs[RESET_INPUT].getVoltage();
+		in.trigger = inputs[TRIGGER_INPUT].getVoltage();
+		in.triggerButton = trigBtn.process(params[TRIGGER_PARAM].getValue() > 0.f);
+		in.eg2TrigPatched = inputs[EG2_TRIG_INPUT].isConnected();
+		in.eg2Trig = inputs[EG2_TRIG_INPUT].getVoltage();
+		VoiceIn& vi = in.voice;
+		vi.vcoPitch = inputs[VCO_VOCT_INPUT].getVoltage();
+		vi.modPitch = inputs[MOD_VOCT_INPUT].getVoltage();
+		vi.syncGate = inputs[SYNC_INPUT].getVoltage();
+		vi.ext1 = inputs[EXT1_INPUT].getVoltage();
+		vi.ext2 = inputs[EXT2_INPUT].getVoltage();
+		vi.vcwInPatched = inputs[VCW_IN_INPUT].isConnected();
+		vi.vcwIn = inputs[VCW_IN_INPUT].getVoltage();
+		vi.vcfInPatched = inputs[VCF_IN_INPUT].isConnected();
+		vi.vcfIn = inputs[VCF_IN_INPUT].getVoltage();
+		vi.foldPatched = inputs[FOLD_INPUT].isConnected();
+		vi.foldCv = inputs[FOLD_INPUT].getVoltage();
+		vi.cutoffPatched = inputs[CUTOFF_INPUT].isConnected();
+		vi.cutoffCv = inputs[CUTOFF_INPUT].getVoltage();
+		vi.vcwVcaPatched = inputs[VCW_VCA_INPUT].isConnected();
+		vi.vcwVcaCv = inputs[VCW_VCA_INPUT].getVoltage();
+		vi.vcfVcaPatched = inputs[VCF_VCA_INPUT].isConnected();
+		vi.vcfVcaCv = inputs[VCF_VCA_INPUT].getVoltage();
+		vi.blendCv = inputs[BLEND_INPUT].getVoltage();
+		vi.uMix1Patched = inputs[UMIX1_INPUT].isConnected();
+		vi.uMix1 = inputs[UMIX1_INPUT].getVoltage();
+		vi.uMix2 = inputs[UMIX2_INPUT].getVoltage();
+
+		InstrumentOut out;
+		inst.process(in, out);
+
+		outputs[SEQ1_CV_OUTPUT].setVoltage(out.seq.cv[0]);
+		outputs[SEQ1_TRIG_OUTPUT].setVoltage(out.seq.trig[0]);
+		outputs[SEQ2_CV_OUTPUT].setVoltage(out.seq.cv[1]);
+		outputs[SEQ2_TRIG_OUTPUT].setVoltage(out.seq.trig[1]);
+		outputs[CLOCK_OUTPUT].setVoltage(out.seq.clockOut);
+		outputs[EG1_OUTPUT].setVoltage(out.voice.eg1);
+		outputs[EG2_OUTPUT].setVoltage(out.voice.eg2);
+		outputs[VCO_OUTPUT].setVoltage(out.voice.vco);
+		outputs[MOD_OUTPUT].setVoltage(out.voice.mod);
+		outputs[NOISE_OUTPUT].setVoltage(out.voice.noise);
+		outputs[MIXER_OUTPUT].setVoltage(out.voice.mixer);
+		outputs[VCW_OUTPUT].setVoltage(out.voice.vcw);
+		outputs[VCF_OUTPUT].setVoltage(out.voice.vcf);
+		outputs[UMIX_OUTPUT].setVoltage(out.voice.uMix);
+		outputs[MAIN_OUTPUT].setVoltage(out.voice.main);
+		fmInapplicable = !out.voice.fmApplicable;
+
+		lights[RUN_LIGHT].setBrightness(q.s.running ? 1.f : 0.f);
+		lights[CHAIN_LIGHT].setBrightness(isChained(q.s.mode) ? 1.f : 0.f);
+		for (int h = 0; h < 2; h++)
+			if (out.seq.tick[h].trigger) trigFlash[h] = int(0.05f * args.sampleRate);
+		if (++dispCount >= 64) {
+			dispCount = 0;
+			refreshDisplay();
+		}
+		for (int h = 0; h < 2; h++)
+			if (trigFlash[h] > 0) trigFlash[h] -= 1;
+	}
+
+	void refreshDisplay() {
+		const Sequencer& q = inst.engine.seq;
+		Display d;
+		for (int b = 0; b < 2; b++) {
+			for (int i = 0; i < kBankSteps; i++) {
+				d.gate[b][i] = q.s.banks[b].steps[i].gate;
+				d.cv[b][i] = q.s.banks[b].steps[i].cv;
+			}
+			d.len[b] = q.bankLen(b);
+			d.play[b] = q.playPos(b);
+			d.write[b] = q.writePos(b);
+			d.trig[b] = trigFlash[b] > 0;
+		}
+		d.chained = isChained(q.s.mode);
+		d.running = q.s.running;
+		d.classic = isReference(q.s.mode);
+		disp = d;
+	}
+
+	json_t* dataToJson() override { return patchToJson(inst.engine.seq.s, menu, extraJson); }
+
+	void dataFromJson(json_t* root) override {
+		SeqState s = inst.engine.seq.s;
+		MenuSettings m = menu;
+		loadWarning.clear();
+		json_t* extra = patchFromJson(root, s, m, &loadWarning);
+		if (extraJson) json_decref(extraJson);
+		extraJson = extra;
+		inst.engine.seq.s = s;
+		menu = m;
+		for (int h = 0; h < 2; h++) {
+			lastLen[h] = s.banks[h].length;
+			lastWofs[h] = s.heads[h].writeOffset;
+		}
+		lastScale = s.scale;
+		if (!loadWarning.empty()) WARN("MINOTAUR: %s", loadWarning.c_str());
+	}
+
+	bool fmInapplicable = false;
+
+private:
+	static constexpr uint32_t kQueue = 64;
+	Cmd queue[kQueue];
+	std::atomic<uint32_t> qHead{0}, qTail{0};
+	dsp::BooleanTrigger flipBtn[2], shiftBtn[2], resetBtn, advanceBtn, saveBtn, recallBtn, trigBtn;
+	Schmitt runIn;
+	int lastLen[2] = {8, 8}, lastWofs[2] = {0, 0}, lastScale = kScaleMajor;
+	int dispCount = 0, trigFlash[2] = {0, 0};
+
+	void applyCommands() {
+		uint32_t t = qTail.load(std::memory_order_relaxed);
+		const uint32_t h = qHead.load(std::memory_order_acquire);
+		Sequencer& q = inst.engine.seq;
+		for (; t != h; t++) {
+			const Cmd& c = queue[t % kQueue];
+			switch (c.op) {
+				case Op::Toggle: q.toggleStep(c.a, c.b); break;
+				case Op::SetMode: {
+					const bool chained = isChained(q.s.mode);
+					q.setMode(c.a ? (chained ? SeqMode::ReferenceChain16 : SeqMode::Reference8)
+					              : (chained ? SeqMode::MinotaurChain32 : SeqMode::Minotaur16));
+					break;
+				}
+				case Op::Clear: q.clear(); break;
+				case Op::Reseed: q.reseed(c.v); break;
+				case Op::Reset: q.reset(); break;
+				case Op::BufferSave: q.bufferSave(); break;
+				case Op::BufferRecall: q.bufferRecall(); break;
+				case Op::RotateReset: q.rotateReset(c.a); break;
+				case Op::WriteReset: q.writeOffsetReset(c.a); break;
+				case Op::ChainSnap: q.rotateReset(1); break;
+			}
+		}
+		qTail.store(t, std::memory_order_release);
+	}
+};
+
+// ---- panel -------------------------------------------------------------------------------
+
+namespace {
+
+const NVGcolor kRed = nvgRGB(0xe0, 0x3a, 0x2e), kGreen = nvgRGB(0x3c, 0xe0, 0x6a), kCyan = nvgRGB(0x40, 0xc8, 0xf0),
+               kAmber = nvgRGB(0xff, 0xa8, 0x3a), kDim = nvgRGB(0x9a, 0xa0, 0xa8), kBronze = nvgRGB(0xd0, 0x8a, 0x5a);
+
+// Two rows of 16 steps. Row = bank. Filled red = gate on; the bar = stored voltage (centre
+// = 0 V); green frame = SEQ1's play head, cyan = SEQ2's; the small triangle = a write head.
+// Dimmed steps are beyond the length. Click a step to toggle it.
+struct StepGrid : widget::OpaqueWidget {
+	Minotaur* module = nullptr;
+	static constexpr float kCellsX = 16.f;
+
+	void cellRect(int b, int i, float& x, float& y, float& w, float& h) const {
+		w = box.size.x / kCellsX;
+		h = box.size.y / 2.f - 2.f;
+		x = w * float(i);
+		y = b == 0 ? 0.f : box.size.y / 2.f + 2.f;
+	}
+	// A head's address -> (bank, step).
+	static void locate(const Minotaur::Display& d, int head, int addr, int& b, int& i) {
+		if (d.chained) {
+			b = addr < d.len[0] ? 0 : 1;
+			i = b == 0 ? addr : addr - d.len[0];
+		} else {
+			b = head;
+			i = addr;
+		}
+	}
+	void drawLayer(const DrawArgs& args, int layer) override {
+		if (layer != 1) return;
+		Minotaur::Display d;
+		if (module) d = module->disp;
+		else {
+			for (int i = 0; i < 16; i += 3) d.gate[0][i] = true;
+			for (int i = 1; i < 16; i += 5) d.gate[1][i] = true;
+		}
+		const int maxLen = d.classic ? 8 : 16;
+		for (int b = 0; b < 2; b++)
+			for (int i = 0; i < kBankSteps; i++) {
+				float x, y, w, h;
+				cellRect(b, i, x, y, w, h);
+				const bool active = i < std::min(d.len[b], maxLen);
+				nvgBeginPath(args.vg);
+				nvgRoundedRect(args.vg, x + 1.f, y, w - 2.f, h, 1.5f);
+				NVGcolor fill = d.gate[b][i] ? kRed : nvgRGB(0x2a, 0x2d, 0x33);
+				if (!active) fill = nvgTransRGBA(fill, 60);
+				nvgFillColor(args.vg, fill);
+				nvgFill(args.vg);
+				// Stored voltage bar.
+				const float v = d.cv[b][i] / 5.f;
+				const float cy = y + h / 2.f;
+				nvgBeginPath(args.vg);
+				nvgRect(args.vg, x + w * 0.42f, v > 0 ? cy - v * h * 0.45f : cy, w * 0.16f, std::fabs(v) * h * 0.45f);
+				nvgFillColor(args.vg, nvgTransRGBA(kAmber, active ? 220 : 70));
+				nvgFill(args.vg);
+			}
+		for (int head = 0; head < 2; head++) {
+			int b, i;
+			float x, y, w, h;
+			locate(d, head, d.play[head], b, i);
+			cellRect(b, i, x, y, w, h);
+			nvgBeginPath(args.vg);
+			nvgRoundedRect(args.vg, x + 0.5f, y - 0.5f, w - 1.f, h + 1.f, 2.f);
+			nvgStrokeColor(args.vg, head == 0 ? kGreen : kCyan);
+			nvgStrokeWidth(args.vg, d.trig[head] ? 2.2f : 1.2f);
+			nvgStroke(args.vg);
+			locate(d, head, d.write[head], b, i);
+			cellRect(b, i, x, y, w, h);
+			nvgBeginPath(args.vg);
+			const float ty = head == 0 ? y + 1.f : y + h - 1.f, dir = head == 0 ? 1.f : -1.f;
+			nvgMoveTo(args.vg, x + w / 2.f - 3.f, ty);
+			nvgLineTo(args.vg, x + w / 2.f + 3.f, ty);
+			nvgLineTo(args.vg, x + w / 2.f, ty + dir * 4.f);
+			nvgClosePath(args.vg);
+			nvgFillColor(args.vg, head == 0 ? kGreen : kCyan);
+			nvgFill(args.vg);
+		}
+	}
+	void onButton(const ButtonEvent& e) override {
+		if (e.action == GLFW_PRESS && e.button == GLFW_MOUSE_BUTTON_LEFT && module) {
+			const int b = e.pos.y < box.size.y / 2.f ? 0 : 1;
+			const int i = clamp(int(e.pos.x / (box.size.x / kCellsX)), 0, kBankSteps - 1);
+			module->push(Cmd{Op::Toggle, uint8_t(b), uint8_t(i)});
+			e.consume(this);
+		}
+		OpaqueWidget::onButton(e);
+	}
+};
+
+// Text that follows the module (status line, scale name).
+struct DynLabel : PanelLabel {
+	std::function<std::string()> get;
+	void step() override {
+		if (get) text = get();
+		PanelLabel::step();
+	}
+};
+
+} // namespace
+
+struct MinotaurWidget : ModuleWidget {
+	explicit MinotaurWidget(Minotaur* module) {
+		setModule(module);
+		setPanel(createPanel(asset::plugin(pluginInstance, "res/Minotaur.svg")));
+		const NVGcolor white = nvgRGB(0xff, 0xff, 0xff);
+		auto big = [&](float x, float y, int id, const char* label) {
+			addParam(createParamCentered<RoundBlackKnob>(mm2px(Vec(x, y)), module, id));
+			addLabel(this, Vec(x, y + 8.f), label, 6.f);
+		};
+		auto small = [&](float x, float y, int id, const char* label) {
+			addParam(createParamCentered<RoundSmallBlackKnob>(mm2px(Vec(x, y)), module, id));
+			addLabel(this, Vec(x, y + 6.5f), label, 5.5f);
+		};
+		auto button = [&](float x, float y, int id, const char* label) {
+			addParam(createParamCentered<VCVButton>(mm2px(Vec(x, y)), module, id));
+			addLabel(this, Vec(x, y - 5.f), label, 5.f, kDim);
+		};
+
+		addLabel(this, Vec(24.f, 4.2f), "MINOTAUR", 9.f, white);
+		addLabel(this, Vec(244.f, 4.2f), "d0pe.labs", 6.f, kBronze);
+		for (auto& s : std::vector<std::pair<float, const char*>>{{38.f, "SOURCES"}, {91.f, "MIXER"}, {132.f, "VCW"}, {175.f, "VCF"}, {230.f, "OUT"}})
+			addLabel(this, Vec(s.first, 10.5f), s.second, 6.f, kBronze);
+
+		// Sources.
+		big(12.f, 21.f, Minotaur::VCO_FREQ_PARAM, "VCO");
+		small(29.f, 19.f, Minotaur::VCO_EG_PARAM, "EG1");
+		small(43.f, 19.f, Minotaur::VCO_SEQ_PARAM, "SEQ1");
+		big(12.f, 43.f, Minotaur::MOD_FREQ_PARAM, "MOD");
+		small(29.f, 41.f, Minotaur::MOD_EG_PARAM, "EG1");
+		small(43.f, 41.f, Minotaur::MOD_SEQ_PARAM, "SEQ2");
+		big(59.f, 31.f, Minotaur::FM_PARAM, "FM");
+		// Mixer.
+		small(79.f, 19.f, Minotaur::VCO_LVL_PARAM, "VCO");
+		small(92.f, 19.f, Minotaur::MOD_LVL_PARAM, "MOD");
+		small(105.f, 19.f, Minotaur::RING_LVL_PARAM, "RING");
+		small(79.f, 38.f, Minotaur::NOISE_LVL_PARAM, "NOISE");
+		small(92.f, 38.f, Minotaur::NOISE_TONE_PARAM, "TONE");
+		small(105.f, 38.f, Minotaur::UMIX_LVL_PARAM, "U MIX");
+		// VCW.
+		big(123.f, 21.f, Minotaur::FOLD_PARAM, "FOLD");
+		small(140.f, 19.f, Minotaur::FOLD_EG_PARAM, "EG1/CV");
+		small(140.f, 38.f, Minotaur::FOLD_SEQ_PARAM, "SEQ1");
+		small(123.f, 41.f, Minotaur::BIAS_PARAM, "BIAS");
+		// VCF.
+		big(162.f, 21.f, Minotaur::CUTOFF_PARAM, "CUTOFF");
+		small(179.f, 19.f, Minotaur::CUTOFF_EG_PARAM, "EG1/CV");
+		small(192.f, 19.f, Minotaur::CUTOFF_SEQ_PARAM, "SEQ2");
+		small(166.f, 41.f, Minotaur::RES_PARAM, "RES");
+		small(183.f, 41.f, Minotaur::FILTER_MODE_PARAM, "LP/BP");
+		// Out.
+		addParam(createParamCentered<CKSSThree>(mm2px(Vec(206.f, 21.f)), module, Minotaur::ORDER_PARAM));
+		addLabel(this, Vec(206.f, 14.f), "W>F", 5.f, kDim);
+		addLabel(this, Vec(212.5f, 21.f), "PAR", 5.f, kDim);
+		addLabel(this, Vec(206.f, 28.f), "F>W", 5.f, kDim);
+		big(226.f, 21.f, Minotaur::BLEND_PARAM, "BLEND");
+		big(248.f, 21.f, Minotaur::VOLUME_PARAM, "VOLUME");
+		small(210.f, 41.f, Minotaur::EG1_DECAY_PARAM, "EG1 DEC");
+		small(228.f, 41.f, Minotaur::EG2_DECAY_PARAM, "EG2 DEC");
+		small(248.f, 41.f, Minotaur::EG_MIX_PARAM, "TRIG MIX");
+
+		// Sequencer rows.
+		for (auto& s : std::vector<std::pair<float, const char*>>{{10.f, "CORRUPT"}, {24.f, "RANGE"}, {38.f, "LENGTH"}, {52.f, "WRITE"}})
+			addLabel(this, Vec(s.first, 59.5f), s.second, 5.f, kDim);
+		for (int h = 0; h < 2; h++) {
+			const float y = h == 0 ? 66.f : 79.f;
+			addParam(createParamCentered<RoundSmallBlackKnob>(mm2px(Vec(10.f, y)), module, Minotaur::CORRUPT1_PARAM + h));
+			addParam(createParamCentered<RoundSmallBlackKnob>(mm2px(Vec(24.f, y)), module, Minotaur::RANGE1_PARAM + h));
+			addParam(createParamCentered<RoundSmallBlackKnob>(mm2px(Vec(38.f, y)), module, Minotaur::LENGTH1_PARAM + h));
+			addParam(createParamCentered<Trimpot>(mm2px(Vec(52.f, y)), module, Minotaur::WOFS1_PARAM + h));
+			addLabel(this, Vec(61.f, y), h == 0 ? "1" : "2", 7.f, h == 0 ? kGreen : kCyan);
+			addParam(createParamCentered<VCVButton>(mm2px(Vec(206.f, y)), module, Minotaur::FLIP1_PARAM + h));
+			addParam(createParamCentered<VCVButton>(mm2px(Vec(217.f, y)), module, Minotaur::SHIFT1_PARAM + h));
+		}
+		addLabel(this, Vec(206.f, 59.5f), "FLIP", 5.f, kDim);
+		addLabel(this, Vec(217.f, 59.5f), "SHIFT", 5.f, kDim);
+		StepGrid* grid = createWidget<StepGrid>(mm2px(Vec(66.f, 60.5f)));
+		grid->box.size = mm2px(Vec(132.f, 24.f));
+		grid->module = module;
+		addChild(grid);
+		addParam(createParamCentered<RoundSmallBlackKnob>(mm2px(Vec(236.f, 66.f)), module, Minotaur::SCALE_PARAM));
+		DynLabel* scale = new DynLabel;
+		scale->fontSize = 5.f;
+		scale->color = kAmber;
+		scale->box.size = mm2px(Vec(36.f, 4.f));
+		scale->box.pos = mm2px(Vec(236.f, 73.f)).minus(scale->box.size.div(2));
+		scale->get = [module]() {
+			if (!module) return std::string("Major");
+			int i = int(std::round(module->params[Minotaur::SCALE_PARAM].getValue()));
+			return std::string(kScales[clamp(i, 0, kScaleCount - 1)].name);
+		};
+		addChild(scale);
+		addLabel(this, Vec(236.f, 59.5f), "SCALE", 5.f, kDim);
+		addParam(createParamCentered<Trimpot>(mm2px(Vec(254.f, 66.f)), module, Minotaur::ROOT_PARAM));
+		addLabel(this, Vec(254.f, 59.5f), "ROOT", 5.f, kDim);
+
+		// Transport row.
+		addParam(createParamCentered<RoundSmallBlackKnob>(mm2px(Vec(10.f, 91.f)), module, Minotaur::TEMPO_PARAM));
+		addLabel(this, Vec(10.f, 85.5f), "TEMPO", 5.f, kDim);
+		addParam(createLightParamCentered<VCVLightLatch<MediumSimpleLight<GreenLight>>>(mm2px(Vec(24.f, 91.f)), module,
+		                                                                                Minotaur::RUN_PARAM, Minotaur::RUN_LIGHT));
+		addLabel(this, Vec(24.f, 85.5f), "RUN", 5.f, kDim);
+		button(35.f, 91.f, Minotaur::RESET_PARAM, "RESET");
+		button(46.f, 91.f, Minotaur::ADVANCE_PARAM, "ADV");
+		addParam(createLightParamCentered<VCVLightLatch<MediumSimpleLight<YellowLight>>>(mm2px(Vec(58.f, 91.f)), module,
+		                                                                                 Minotaur::CHAIN_PARAM, Minotaur::CHAIN_LIGHT));
+		addLabel(this, Vec(58.f, 85.5f), "CHAIN", 5.f, kDim);
+		button(70.f, 91.f, Minotaur::SAVE_PARAM, "SAVE");
+		button(81.f, 91.f, Minotaur::RECALL_PARAM, "RECALL");
+		button(92.f, 91.f, Minotaur::TRIGGER_PARAM, "TRIG");
+		DynLabel* status = new DynLabel;
+		status->fontSize = 5.5f;
+		status->color = kDim;
+		status->box.size = mm2px(Vec(90.f, 4.f));
+		status->box.pos = mm2px(Vec(150.f, 91.f)).minus(status->box.size.div(2));
+		status->get = [module]() -> std::string {
+			if (!module) return "MINOTAUR 16";
+			const Minotaur::Display& d = module->disp;
+			static const char* ch[] = {"Clean", "Analog", "Worn"};
+			std::string s = d.classic ? (d.chained ? "CLASSIC CHAIN 16" : "CLASSIC 8") : (d.chained ? "MINOTAUR CHAIN 32" : "MINOTAUR 16");
+			s += std::string("  ·  ") + ch[int(module->menu.character)];
+			if (module->fmInapplicable) s += "  ·  FM n/a on an external source";
+			return s;
+		};
+		addChild(status);
+
+		// Jacks: row A inputs, row B five inputs then the outputs.
+		struct J {
+			int id;
+			const char* label;
+		};
+		const J rowA[20] = {{Minotaur::CLOCK1_INPUT, "CLK 1"}, {Minotaur::CLOCK2_INPUT, "CLK 2"}, {Minotaur::RESET_INPUT, "RESET"},
+		                    {Minotaur::RUN_INPUT, "RUN"}, {Minotaur::FLIP1_INPUT, "FLIP 1"}, {Minotaur::FLIP2_INPUT, "FLIP 2"},
+		                    {Minotaur::CORRUPT1_INPUT, "CORR 1"}, {Minotaur::CORRUPT2_INPUT, "CORR 2"}, {Minotaur::ROOT_INPUT, "ROOT"},
+		                    {Minotaur::TRIGGER_INPUT, "TRIG"}, {Minotaur::EG2_TRIG_INPUT, "EG2 TRG"}, {Minotaur::VCO_VOCT_INPUT, "VCO V/O"},
+		                    {Minotaur::MOD_VOCT_INPUT, "MOD V/O"}, {Minotaur::SYNC_INPUT, "SYNC"}, {Minotaur::EXT1_INPUT, "EXT 1"},
+		                    {Minotaur::EXT2_INPUT, "EXT 2"}, {Minotaur::BLEND_INPUT, "BLEND"}, {Minotaur::FOLD_INPUT, "FOLD"},
+		                    {Minotaur::CUTOFF_INPUT, "CUTOFF"}, {Minotaur::VCW_VCA_INPUT, "VCW VCA"}};
+		const J rowBIn[5] = {{Minotaur::VCF_VCA_INPUT, "VCF VCA"}, {Minotaur::VCW_IN_INPUT, "VCW IN"}, {Minotaur::VCF_IN_INPUT, "VCF IN"},
+		                     {Minotaur::UMIX1_INPUT, "U MIX 1"}, {Minotaur::UMIX2_INPUT, "U MIX 2"}};
+		const J rowBOut[15] = {{Minotaur::SEQ1_CV_OUTPUT, "SEQ1 CV"}, {Minotaur::SEQ1_TRIG_OUTPUT, "SEQ1 TRG"},
+		                       {Minotaur::SEQ2_CV_OUTPUT, "SEQ2 CV"}, {Minotaur::SEQ2_TRIG_OUTPUT, "SEQ2 TRG"},
+		                       {Minotaur::CLOCK_OUTPUT, "CLOCK"}, {Minotaur::EG1_OUTPUT, "EG1"}, {Minotaur::EG2_OUTPUT, "EG2"},
+		                       {Minotaur::VCO_OUTPUT, "VCO"}, {Minotaur::MOD_OUTPUT, "MOD"}, {Minotaur::NOISE_OUTPUT, "NOISE"},
+		                       {Minotaur::MIXER_OUTPUT, "MIXER"}, {Minotaur::VCW_OUTPUT, "VCW"}, {Minotaur::VCF_OUTPUT, "VCF"},
+		                       {Minotaur::UMIX_OUTPUT, "U MIX"}, {Minotaur::MAIN_OUTPUT, "MAIN"}};
+		auto jx = [](int slot) { return 9.f + 12.6f * float(slot); };
+		for (int i = 0; i < 20; i++) {
+			addInput(createInputCentered<PJ301MPort>(mm2px(Vec(jx(i), 106.f)), module, rowA[i].id));
+			addLabel(this, Vec(jx(i), 100.5f), rowA[i].label, 4.6f, kDim);
+		}
+		for (int i = 0; i < 5; i++) {
+			addInput(createInputCentered<PJ301MPort>(mm2px(Vec(jx(i), 120.f)), module, rowBIn[i].id));
+			addLabel(this, Vec(jx(i), 114.5f), rowBIn[i].label, 4.6f, kDim);
+		}
+		for (int i = 0; i < 15; i++) {
+			addOutput(createOutputCentered<PJ301MPort>(mm2px(Vec(jx(5 + i), 120.f)), module, rowBOut[i].id));
+			addLabel(this, Vec(jx(5 + i), 114.5f), rowBOut[i].label, 4.6f, white);
+		}
+	}
+
+	void appendContextMenu(Menu* menu) override {
+		Minotaur* m = getModule<Minotaur>();
+		if (!m) return;
+		menu->addChild(new MenuSeparator);
+		menu->addChild(createIndexSubmenuItem(
+		    "Sequencer mode", {"MINOTAUR (16 steps, chain 32)", "Classic (8 steps, chain 16, Labyrinth-style)"},
+		    [=]() { return isReference(m->inst.engine.seq.s.mode) ? 1 : 0; },
+		    [=](int i) { m->push(Cmd{Op::SetMode, uint8_t(i)}); }));
+		menu->addChild(createIndexSubmenuItem(
+		    "BIT FLIP jacks", {"Level: flip every step while high", "Edge: one flip per rising edge"},
+		    [=]() { return int(m->inst.engine.seq.s.flipMode); },
+		    [=](int i) { m->inst.engine.seq.s.flipMode = FlipMode(i); }));
+		menu->addChild(createBoolPtrMenuItem("Unipolar CV outputs (0..5 V)", "", &m->menu.unipolar));
+		menu->addChild(createBoolPtrMenuItem("RESET jack also recalls the buffer", "", &m->menu.resetRecallsBuffer));
+		menu->addChild(createMenuItem("Rotate SEQ1 back", "", [=]() { m->push(Cmd{Op::RotateReset, 0}); }));
+		menu->addChild(createMenuItem("Rotate SEQ2 back / snap SEQ2 to SEQ1 (chained)", "", [=]() { m->push(Cmd{Op::RotateReset, 1}); }));
+		menu->addChild(createMenuItem("Clear both sequences", "", [=]() { m->push(Cmd{Op::Clear}); }));
+		menu->addChild(createMenuItem("New random future (reseed)", "", [=]() { m->push(Cmd{Op::Reseed, 0, 0, random::u64()}); }));
+
+		menu->addChild(new MenuSeparator);
+		static const std::vector<std::string> kSrc = {"Off (nothing computed)", "Internal oscillator", "External (EXT jack)"};
+		menu->addChild(createIndexSubmenuItem("Source 1 (VCO)", kSrc, [=]() { return int(m->menu.source[0]); },
+		                                      [=](int i) { m->menu.source[0] = SourceKind(i); }));
+		menu->addChild(createIndexSubmenuItem("Source 2 (MOD)", kSrc, [=]() { return int(m->menu.source[1]); },
+		                                      [=](int i) { m->menu.source[1] = SourceKind(i); }));
+		menu->addChild(createIndexSubmenuItem("Character", {"Clean (exact)", "Analog", "Worn"}, [=]() { return int(m->menu.character); },
+		                                      [=](int i) { m->menu.character = Character(i); }));
+		menu->addChild(createMenuItem("New analog unit (other tolerances)", "", [=]() { m->menu.unitSeed = uint32_t(random::u32() & 0x7fffffff); }));
+		menu->addChild(createIndexSubmenuItem("Oversampling", {"1x", "2x", "4x"},
+		                                      [=]() { return m->menu.oversample == 4 ? 2 : (m->menu.oversample == 2 ? 1 : 0); },
+		                                      [=](int i) { m->menu.oversample = i == 2 ? 4 : (i == 1 ? 2 : 1); }));
+		menu->addChild(createIndexSubmenuItem("Mixer overdrive", {"Soft", "Hard", "Asymmetric", "None"}, [=]() { return int(m->menu.sat); },
+		                                      [=](int i) { m->menu.sat = SatModel(i); }));
+		menu->addChild(createIndexSubmenuItem("Wavefolder", {"Smooth", "Sharp (breakpoints)"}, [=]() { return int(m->menu.foldModel); },
+		                                      [=](int i) { m->menu.foldModel = FoldModel(i); }));
+		menu->addChild(createBoolPtrMenuItem("FM depth follows the VCO's pitch", "", &m->menu.fmTracks));
+		menu->addChild(createBoolPtrMenuItem("MOD wide range (to 5 kHz)", "", &m->menu.modWide));
+		menu->addChild(createBoolPtrMenuItem("Filter mode runs on to high-pass", "", &m->menu.filterHp));
+		menu->addChild(createBoolPtrMenuItem("Equal-power blend", "", &m->menu.blendEqualPower));
+		menu->addChild(createBoolPtrMenuItem("Output soft limiter", "", &m->menu.limiter));
+	}
+};
+
+Model* modelMinotaur = createModel<Minotaur, MinotaurWidget>("MINOTAUR");

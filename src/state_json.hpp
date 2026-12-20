@@ -1,0 +1,300 @@
+// MINOTAUR patch state <-> JSON (schema "minotaur.patch", version 1). Spec §13.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Only jansson, no Rack: tests/test_state.cpp runs it headless. Everything that decides the
+// future is saved: steps, heads, modes, RNG states (exact replay), the BUFFER, and the
+// right-click settings. Unknown top-level keys are kept and written back (forward
+// compatibility); missing keys keep their defaults (older patches load).
+#pragma once
+#include <minotaur/instrument.hpp>
+
+#include <jansson.h>
+
+#include <cinttypes>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+
+namespace minotaur {
+
+// Right-click settings of the module (the knobs are Rack params and saved by Rack).
+struct MenuSettings {
+	SourceKind source[2] = {SourceKind::Internal, SourceKind::Internal};
+	Character character = Character::Clean;
+	uint32_t unitSeed = 1;
+	int oversample = 2;
+	SatModel sat = SatModel::Soft;
+	FoldModel foldModel = FoldModel::Smooth;
+	bool fmTracks = true, modWide = false, filterHp = false, blendEqualPower = false, limiter = true;
+	bool unipolar = false, resetRecallsBuffer = false;
+};
+
+constexpr const char* kSchema = "minotaur.patch";
+constexpr int kSchemaVersion = 1;
+
+namespace detail {
+inline json_t* u64(uint64_t v) {
+	char b[24];
+	std::snprintf(b, sizeof b, "%016" PRIx64, v);
+	return json_string(b);
+}
+inline bool getU64(json_t* o, const char* k, uint64_t& v) {
+	json_t* j = json_object_get(o, k);
+	if (!json_is_string(j)) return false;
+	v = std::strtoull(json_string_value(j), nullptr, 16);
+	return true;
+}
+template <class T>
+inline void getInt(json_t* o, const char* k, T& v, long lo, long hi) {
+	json_t* j = json_object_get(o, k);
+	if (!json_is_integer(j)) return;
+	long x = long(json_integer_value(j));
+	if (x >= lo && x <= hi) v = T(x);
+}
+inline void getBool(json_t* o, const char* k, bool& v) {
+	json_t* j = json_object_get(o, k);
+	if (json_is_boolean(j)) v = json_is_true(j);
+}
+
+inline json_t* bankToJson(const Bank& b) {
+	json_t* o = json_object();
+	char gates[kBankSteps + 1];
+	json_t* cvs = json_array();
+	for (int i = 0; i < kBankSteps; i++) {
+		gates[i] = b.steps[i].gate ? '1' : '0';
+		json_array_append_new(cvs, json_real(b.steps[i].cv));
+	}
+	gates[kBankSteps] = 0;
+	json_object_set_new(o, "gates", json_string(gates));
+	json_object_set_new(o, "cv", cvs);
+	json_object_set_new(o, "length", json_integer(b.length));
+	return o;
+}
+inline void bankFromJson(json_t* o, Bank& b) {
+	if (!json_is_object(o)) return;
+	if (json_t* g = json_object_get(o, "gates"); json_is_string(g)) {
+		const char* s = json_string_value(g);
+		for (int i = 0; i < kBankSteps && s[i]; i++) b.steps[i].gate = s[i] == '1';
+	}
+	if (json_t* c = json_object_get(o, "cv"); json_is_array(c)) {
+		for (int i = 0; i < kBankSteps && i < int(json_array_size(c)); i++) {
+			json_t* v = json_array_get(c, i);
+			if (!json_is_number(v)) continue;
+			double x = json_number_value(v);
+			// Stored voltages are [-5, +5] by invariant; a damaged file can't break that.
+			if (x == x) b.steps[i].cv = float(x < -5.0 ? -5.0 : (x > 5.0 ? 5.0 : x));
+		}
+	}
+	getInt(o, "length", b.length, 1, kBankSteps);
+}
+inline json_t* rngToJson(const Pcg32& r) {
+	json_t* o = json_object();
+	json_object_set_new(o, "state", u64(r.state));
+	json_object_set_new(o, "inc", u64(r.inc));
+	return o;
+}
+inline void rngFromJson(json_t* o, Pcg32& r) {
+	if (!json_is_object(o)) return;
+	uint64_t s, i;
+	if (getU64(o, "state", s) && getU64(o, "inc", i) && (i & 1u)) {
+		r.state = s;
+		r.inc = i;
+	}
+}
+} // namespace detail
+
+inline json_t* seqToJson(const SeqState& s) {
+	using namespace detail;
+	json_t* o = json_object();
+	json_object_set_new(o, "mode", json_integer(int(s.mode)));
+	json_t* banks = json_array();
+	for (const Bank& b : s.banks) json_array_append_new(banks, bankToJson(b));
+	json_object_set_new(o, "banks", banks);
+	json_t* heads = json_array();
+	for (const Head& h : s.heads) {
+		json_t* j = json_object();
+		json_object_set_new(j, "pos", json_integer(h.pos));
+		json_object_set_new(j, "armed", json_boolean(h.armed));
+		json_object_set_new(j, "writeOffset", json_integer(h.writeOffset));
+		json_array_append_new(heads, j);
+	}
+	json_object_set_new(o, "heads", heads);
+	json_object_set_new(o, "scale", json_integer(s.scale));
+	json_object_set_new(o, "rootMidi", json_integer(s.rootMidi));
+	json_object_set_new(o, "chainOffset", json_integer(s.chainOffset));
+	json_t* rot = json_array();
+	for (int8_t r : s.rotation) json_array_append_new(rot, json_integer(r));
+	json_object_set_new(o, "rotation", rot);
+	json_object_set_new(o, "running", json_boolean(s.running));
+	json_object_set_new(o, "flipMode", json_integer(int(s.flipMode)));
+	json_t* rng = json_object();
+	json_object_set_new(rng, "algorithm", json_string(kRngAlgorithm));
+	json_object_set_new(rng, "seed", u64(s.baseSeed));
+	json_object_set_new(rng, "cvA", rngToJson(s.cvRng[0]));
+	json_object_set_new(rng, "cvB", rngToJson(s.cvRng[1]));
+	json_object_set_new(rng, "gateA", rngToJson(s.gateRng[0]));
+	json_object_set_new(rng, "gateB", rngToJson(s.gateRng[1]));
+	json_object_set_new(o, "rng", rng);
+	json_t* ticks = json_array();
+	for (uint64_t t : s.ticks) json_array_append_new(ticks, u64(t));
+	json_object_set_new(o, "ticks", ticks);
+	if (s.buffer.valid) {
+		const BufferSlot& b = s.buffer;
+		json_t* j = json_object();
+		json_t* bb = json_array();
+		for (const Bank& k : b.banks) json_array_append_new(bb, bankToJson(k));
+		json_object_set_new(j, "banks", bb);
+		json_t* wo = json_array();
+		for (uint8_t w : b.writeOffset) json_array_append_new(wo, json_integer(w));
+		json_object_set_new(j, "writeOffset", wo);
+		json_t* br = json_array();
+		for (int8_t r : b.rotation) json_array_append_new(br, json_integer(r));
+		json_object_set_new(j, "rotation", br);
+		json_object_set_new(j, "chainOffset", json_integer(b.chainOffset));
+		json_object_set_new(j, "scale", json_integer(b.scale));
+		json_object_set_new(j, "mode", json_integer(int(b.mode)));
+		json_object_set_new(o, "buffer", j);
+	}
+	return o;
+}
+
+// Loads what is there and valid. Returns false, with a warning, when the RNG algorithm is
+// unknown: the steps still load, but the future is reseeded instead of silently different.
+inline bool seqFromJson(json_t* o, SeqState& s, std::string* warning = nullptr) {
+	using namespace detail;
+	if (!json_is_object(o)) return false;
+	getInt(o, "mode", s.mode, 0, 3);
+	if (json_t* banks = json_object_get(o, "banks"); json_is_array(banks))
+		for (int i = 0; i < 2 && i < int(json_array_size(banks)); i++) bankFromJson(json_array_get(banks, i), s.banks[i]);
+	if (json_t* heads = json_object_get(o, "heads"); json_is_array(heads))
+		for (int i = 0; i < 2 && i < int(json_array_size(heads)); i++) {
+			json_t* h = json_array_get(heads, i);
+			if (!json_is_object(h)) continue;
+			getInt(h, "pos", s.heads[i].pos, 0, 31);
+			getBool(h, "armed", s.heads[i].armed);
+			getInt(h, "writeOffset", s.heads[i].writeOffset, 0, 31);
+		}
+	getInt(o, "scale", s.scale, 0, kScaleCount - 1);
+	getInt(o, "rootMidi", s.rootMidi, 0, 127);
+	getInt(o, "chainOffset", s.chainOffset, 0, 31);
+	if (json_t* rot = json_object_get(o, "rotation"); json_is_array(rot))
+		for (int i = 0; i < 3 && i < int(json_array_size(rot)); i++)
+			if (json_is_integer(json_array_get(rot, i))) s.rotation[i] = int8_t(json_integer_value(json_array_get(rot, i)) % 32);
+	getBool(o, "running", s.running);
+	getInt(o, "flipMode", s.flipMode, 0, 1);
+	bool ok = true;
+	if (json_t* rng = json_object_get(o, "rng"); json_is_object(rng)) {
+		json_t* alg = json_object_get(rng, "algorithm");
+		if (json_is_string(alg) && std::strcmp(json_string_value(alg), kRngAlgorithm) != 0) {
+			ok = false;
+			if (warning) *warning = std::string("unknown random algorithm '") + json_string_value(alg) + "', reseeded";
+		} else {
+			getU64(rng, "seed", s.baseSeed);
+			rngFromJson(json_object_get(rng, "cvA"), s.cvRng[0]);
+			rngFromJson(json_object_get(rng, "cvB"), s.cvRng[1]);
+			rngFromJson(json_object_get(rng, "gateA"), s.gateRng[0]);
+			rngFromJson(json_object_get(rng, "gateB"), s.gateRng[1]);
+		}
+	}
+	if (json_t* t = json_object_get(o, "ticks"); json_is_array(t))
+		for (int i = 0; i < 2 && i < int(json_array_size(t)); i++)
+			if (json_is_string(json_array_get(t, i))) s.ticks[i] = std::strtoull(json_string_value(json_array_get(t, i)), nullptr, 16);
+	s.buffer.valid = false;
+	if (json_t* j = json_object_get(o, "buffer"); json_is_object(j)) {
+		BufferSlot& b = s.buffer;
+		b.valid = true;
+		if (json_t* bb = json_object_get(j, "banks"); json_is_array(bb))
+			for (int i = 0; i < 2 && i < int(json_array_size(bb)); i++) bankFromJson(json_array_get(bb, i), b.banks[i]);
+		if (json_t* wo = json_object_get(j, "writeOffset"); json_is_array(wo))
+			for (int i = 0; i < 2 && i < int(json_array_size(wo)); i++)
+				if (json_is_integer(json_array_get(wo, i))) b.writeOffset[i] = uint8_t(json_integer_value(json_array_get(wo, i)) & 31);
+		if (json_t* br = json_object_get(j, "rotation"); json_is_array(br))
+			for (int i = 0; i < 3 && i < int(json_array_size(br)); i++)
+				if (json_is_integer(json_array_get(br, i))) b.rotation[i] = int8_t(json_integer_value(json_array_get(br, i)) % 32);
+		getInt(j, "chainOffset", b.chainOffset, 0, 31);
+		getInt(j, "scale", b.scale, 0, kScaleCount - 1);
+		getInt(j, "mode", b.mode, 0, 3);
+	}
+	return ok;
+}
+
+inline json_t* menuToJson(const MenuSettings& m) {
+	json_t* o = json_object();
+	json_t* src = json_array();
+	for (SourceKind k : m.source) json_array_append_new(src, json_integer(int(k)));
+	json_object_set_new(o, "sources", src);
+	json_object_set_new(o, "character", json_integer(int(m.character)));
+	json_object_set_new(o, "unitSeed", json_integer(m.unitSeed));
+	json_object_set_new(o, "oversample", json_integer(m.oversample));
+	json_object_set_new(o, "mixerCurve", json_integer(int(m.sat)));
+	json_object_set_new(o, "foldModel", json_integer(int(m.foldModel)));
+	json_object_set_new(o, "fmTracks", json_boolean(m.fmTracks));
+	json_object_set_new(o, "modWide", json_boolean(m.modWide));
+	json_object_set_new(o, "filterHp", json_boolean(m.filterHp));
+	json_object_set_new(o, "blendEqualPower", json_boolean(m.blendEqualPower));
+	json_object_set_new(o, "limiter", json_boolean(m.limiter));
+	json_object_set_new(o, "unipolar", json_boolean(m.unipolar));
+	json_object_set_new(o, "resetRecallsBuffer", json_boolean(m.resetRecallsBuffer));
+	return o;
+}
+inline void menuFromJson(json_t* o, MenuSettings& m) {
+	using namespace detail;
+	if (!json_is_object(o)) return;
+	if (json_t* src = json_object_get(o, "sources"); json_is_array(src))
+		for (int i = 0; i < 2 && i < int(json_array_size(src)); i++) {
+			json_t* v = json_array_get(src, i);
+			if (json_is_integer(v) && json_integer_value(v) >= 0 && json_integer_value(v) <= 2) m.source[i] = SourceKind(json_integer_value(v));
+		}
+	getInt(o, "character", m.character, 0, 2);
+	getInt(o, "unitSeed", m.unitSeed, 0, 0x7fffffffL);
+	getInt(o, "oversample", m.oversample, 1, 4);
+	if (m.oversample == 3) m.oversample = 2;
+	getInt(o, "mixerCurve", m.sat, 0, 3);
+	getInt(o, "foldModel", m.foldModel, 0, 1);
+	getBool(o, "fmTracks", m.fmTracks);
+	getBool(o, "modWide", m.modWide);
+	getBool(o, "filterHp", m.filterHp);
+	getBool(o, "blendEqualPower", m.blendEqualPower);
+	getBool(o, "limiter", m.limiter);
+	getBool(o, "unipolar", m.unipolar);
+	getBool(o, "resetRecallsBuffer", m.resetRecallsBuffer);
+}
+
+// The whole module state. `extra` holds unknown top-level keys from a newer version.
+inline json_t* patchToJson(const SeqState& s, const MenuSettings& m, json_t* extra) {
+	json_t* root = json_object();
+	if (extra) json_object_update(root, extra);
+	json_object_set_new(root, "schema", json_string(kSchema));
+	json_object_set_new(root, "version", json_integer(kSchemaVersion));
+	json_object_set_new(root, "sequencer", seqToJson(s));
+	json_object_set_new(root, "settings", menuToJson(m));
+	return root;
+}
+// Returns the unknown top-level keys (new reference, or nullptr) for the caller to keep.
+inline json_t* patchFromJson(json_t* root, SeqState& s, MenuSettings& m, std::string* warning = nullptr) {
+	if (!json_is_object(root)) return nullptr;
+	json_t* sch = json_object_get(root, "schema");
+	if (json_is_string(sch) && std::strcmp(json_string_value(sch), kSchema) != 0) {
+		if (warning) *warning = "not a MINOTAUR patch";
+		return nullptr;
+	}
+	seqFromJson(json_object_get(root, "sequencer"), s, warning);
+	menuFromJson(json_object_get(root, "settings"), m);
+	json_t* extra = json_object();
+	const char* key;
+	json_t* val;
+	json_object_foreach(root, key, val) {
+		if (!std::strcmp(key, "schema") || !std::strcmp(key, "version") || !std::strcmp(key, "sequencer") ||
+		    !std::strcmp(key, "settings"))
+			continue;
+		json_object_set(extra, key, val);
+	}
+	if (json_object_size(extra) == 0) {
+		json_decref(extra);
+		return nullptr;
+	}
+	return extra;
+}
+
+} // namespace minotaur

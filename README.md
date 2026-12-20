@@ -23,8 +23,10 @@ being referenced; no Moog code, firmware, circuits or artwork are used.
 | M0 reference ledger | done: [docs/LABYRINTH_REFERENCE.md](docs/LABYRINTH_REFERENCE.md) |
 | M1 headless sequencer | done: `dsp/include/minotaur/{rng,quantizer,sequencer,clock}.hpp`, 74 checks green |
 | M2 signal graph + CHARACTER | done: `voice.hpp`, `instrument.hpp`, 40 checks green, ~2.5 % of a core |
-| M3 VCV module | next |
+| M3 VCV module | done: 52 HP panel, clickable step grid, 50 params / 25 inputs / 15 outputs, saves and reloads exactly; checked in Rack Pro 2.6.6 (sandbox) |
 | M4 engines · M5 workstation · M6 agent/live | open |
+
+![MINOTAUR panel](docs/img/panel.png)
 
 Gate status per test ID: [docs/TEST_MATRIX.md](docs/TEST_MATRIX.md).
 
@@ -56,9 +58,32 @@ g++ -std=c++17 -O2 -Idsp/include tools/render_audio.cpp -o build/render_audio -s
 ./build/render_audio demo.wav 0 1 20                      # patch 0..2, character 0..2, seconds
 ```
 
-Tools: [tools/tools.md](tools/tools.md). The Rack plugin (M3) will live at the repository
-root (`plugin.json`, `Makefile`, `src/`, `res/`), because the VCV Library builds there; the
-spec's `rack/` folder is not used.
+**Rack plugin** (at the repository root, where the VCV Library builds it; needs the
+[Rack SDK](https://vcvrack.com/manual/Building)):
+
+```sh
+make RACK_DIR=<path to Rack-SDK>          # build
+make RACK_DIR=<path to Rack-SDK> dist     # dist/MINOTAUR-<version>-<platform>.vcvplugin
+```
+
+**State tests** link jansson from Rack: add `-Isrc -I<Rack-SDK>/dep/include` and
+`-L<Rack-SDK> -lRack`, and run with Rack's folder on `PATH` (see `tests/test_state.cpp`).
+
+Tools: [tools/tools.md](tools/tools.md).
+
+## Using it
+
+- **Grid**: two rows of 16 steps. Red = gate on, the amber bar = the stored voltage, green
+  frame = SEQ1's play head, cyan = SEQ2's, triangles = write heads. Click a step to toggle
+  it (a new voltage is drawn when it turns on).
+- **Per sequencer**: CORRUPT, CV RANGE, LENGTH (1–16), WRITE (write-head offset), FLIP and
+  SHIFT buttons. **CHAIN** joins both memories into one (32 steps; 16 in Classic).
+- **Transport**: TEMPO, RUN, RESET, ADVANCE, SAVE / RECALL (the buffer), TRIG.
+- **Right-click**: sequencer mode (MINOTAUR / Classic), BIT FLIP jack behaviour, unipolar
+  CV, sources (Off / Internal / External), CHARACTER (Clean / Analog / Worn), a new analog
+  unit, oversampling, mixer curve, folder model, FM tracking, wide MOD range, filter on to
+  high-pass, equal-power blend, limiter, clear, reseed.
+- Not yet: a MIDI port (use any MIDI-CV into ROOT / TRIG / CLK), presets.
 
 ## License
 

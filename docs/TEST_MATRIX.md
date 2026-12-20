@@ -37,11 +37,13 @@ behind each check: [LABYRINTH_REFERENCE.md](LABYRINTH_REFERENCE.md).
 | DSP-007, 008, 010, 011 | open | M4 (modal, wavetable, graph feedback, alias metrics) |
 | DSP-009 | green (M2) | Clean/Analog/Worn x LP/BP/HP: sweeps at full resonance with ±10 V noise bursts stay finite and within ±6 V; Analog self-oscillates from silence |
 | DSP-012 | green (M2) | 1000 ORDER changes at random samples: largest step 0.46 V vs 0.42 V in steady playing (5 ms crossfade) |
-| RT-001 | open | M3 (instrumented process()) |
+| RT-001 | open | process() allocates nothing by construction (fixed arrays, no locks; UI commands through a lock-free queue); no instrumented proof yet |
 | RT-002 | partial (M2) | Instrument at 48 kHz, 2x oversampling, sequencer running: 2.4 % (Clean) / 2.9 % (Analog) of one core; block-size and rate sweep in M3 |
-| SER-001, SER-003 | open | M3 (Rack JSON) |
+| SER-001 | green (M3) | `tests/test_state.cpp`: save → load → save identical; settings, BUFFER and RNG states survive; the reloaded state plays the same 20k steps. In Rack (rackhost, sandbox): state saved, reloaded, continued exactly |
+| SER-003 | green (M3) | Unknown keys written back, sparse old patches load, damaged values clamped or ignored, unknown RNG algorithm warns and reseeds, foreign data refused |
 | SER-002 | partial (M1) | Golden sequencer trace pinned (`7364d790cc18d39c`, seed `0x4d494e4f`). Audio part: M2+. Pinned on Windows/MinGW; Linux check pending |
-| AGT-001, AGT-002 | open | M6 |
+| AGT-001 | partial (M3) | Loads, renders and saves in Rack Pro 2.6.6 via rackhost in a sandbox; all 50 params carry semantic names and units. rack-mcp discovery of a sandbox instance not tried (its discovery dir is the production one) |
+| AGT-002 | open | M6 |
 
 Also checked (no spec ID): LENGTH cycle 8→1→8; BUFFER contents and clear; MIDI clock wins
 while active and times out after 5 s; patched CLOCK 1 overrides MIDI for both SEQs;

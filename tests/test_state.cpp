@@ -1,0 +1,172 @@
+// MINOTAUR SER gates: the patch state through JSON and back (src/state_json.hpp), headless.
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// jansson comes from Rack: link the SDK's import library and run with Rack's folder on PATH.
+// Build (MSYS2 MINGW64):
+//   g++ -std=c++17 -O2 -Wall -Wextra -Idsp/include -Isrc -I$RACK_SDK/dep/include
+//       tests/test_state.cpp -o build/test_state -L$RACK_SDK -lRack     (one line)
+//   PATH="/c/Program Files/VCV/Rack2Pro:$PATH" ./build/test_state
+#include "state_json.hpp"
+
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+
+using namespace minotaur;
+
+static int failures = 0, checks = 0;
+static void check(bool ok, const char* what) {
+	checks++;
+	if (!ok) failures++;
+	std::printf("%s  %s\n", ok ? "ok  " : "FAIL", what);
+}
+
+static std::string dump(json_t* j) {
+	char* s = json_dumps(j, JSON_SORT_KEYS | JSON_COMPACT);
+	std::string r = s ? s : "";
+	std::free(s);
+	return r;
+}
+
+static bool sameMenu(const MenuSettings& a, const MenuSettings& b) {
+	return a.source[0] == b.source[0] && a.source[1] == b.source[1] && a.character == b.character && a.unitSeed == b.unitSeed &&
+	       a.oversample == b.oversample && a.sat == b.sat && a.foldModel == b.foldModel && a.fmTracks == b.fmTracks &&
+	       a.modWide == b.modWide && a.filterHp == b.filterHp && a.blendEqualPower == b.blendEqualPower && a.limiter == b.limiter &&
+	       a.unipolar == b.unipolar && a.resetRecallsBuffer == b.resetRecallsBuffer;
+}
+
+static bool sameFuture(Sequencer a, Sequencer b, int ticks) {
+	for (int i = 0; i < ticks; i++)
+		for (int h = 0; h < 2; h++) {
+			TickResult x = a.tick(h, 0.8f), y = b.tick(h, 0.8f);
+			if (x.play != y.play || x.trigger != y.trigger || x.flipped != y.flipped || x.cvRenewed != y.cvRenewed) return false;
+			if (a.outputCv(h, 0.7f) != b.outputCv(h, 0.7f)) return false;
+		}
+	return true;
+}
+
+int main() {
+	// A state that has lived a little: mutations, a buffer, chain, offsets, settings.
+	Sequencer q(0xC0FFEEull);
+	q.setMode(SeqMode::Minotaur16);
+	q.setLength(0, 13);
+	q.setLength(1, 6);
+	q.setRunning(true);
+	for (int i = 0; i < 3000; i++) {
+		q.tick(0, 0.9f);
+		q.tick(1, 0.4f);
+	}
+	q.writeOffsetInc(0);
+	q.writeOffsetInc(0);
+	q.s.scale = 12;
+	q.s.rootMidi = 63;
+	q.bufferSave();
+	q.setChain(true);
+	q.bitShift(1);
+	q.bitShift(0);
+	for (int i = 0; i < 777; i++) q.tick(1, 1.f);
+	MenuSettings m;
+	m.source[0] = SourceKind::External;
+	m.character = Character::Worn;
+	m.unitSeed = 4242;
+	m.oversample = 4;
+	m.sat = SatModel::Asymmetric;
+	m.foldModel = FoldModel::Sharp;
+	m.fmTracks = false;
+	m.modWide = m.filterHp = m.blendEqualPower = m.unipolar = m.resetRecallsBuffer = true;
+	m.limiter = false;
+
+	// SER-001: save -> load -> save is identical, and the loaded state has the same future.
+	json_t* j1 = patchToJson(q.s, m, nullptr);
+	Sequencer r(1);
+	MenuSettings m2;
+	std::string warn;
+	json_t* extra = patchFromJson(j1, r.s, m2, &warn);
+	json_t* j2 = patchToJson(r.s, m2, extra);
+	check(dump(j1) == dump(j2), "SER-001 save -> load -> save gives the same JSON");
+	check(warn.empty() && extra == nullptr, "SER-001 no warnings, no unknown keys");
+	check(sameMenu(m, m2), "SER-001 every right-click setting survives");
+	check(sameFuture(q, r, 20000), "SER-001 the reloaded state plays the same 20k steps (RNG states saved)");
+	{
+		Sequencer a = q, b = r;
+		a.bufferRecall();
+		b.bufferRecall();
+		bool same = a.s.scale == b.s.scale && a.s.mode == b.s.mode;
+		for (int k = 0; k < 2; k++)
+			for (int i = 0; i < kBankSteps; i++)
+				same &= a.s.banks[k].steps[i].gate == b.s.banks[k].steps[i].gate && a.s.banks[k].steps[i].cv == b.s.banks[k].steps[i].cv;
+		check(same && b.s.buffer.valid, "SER-001 the BUFFER survives and recalls the same sequence");
+	}
+	json_decref(j2);
+	if (extra) json_decref(extra);
+
+	// SER-003: forward compatibility and damage.
+	{
+		json_t* j = patchToJson(q.s, m, nullptr);
+		json_object_set_new(j, "futureFeature", json_pack("{s:i}", "lanes", 4));
+		Sequencer t(1);
+		MenuSettings tm;
+		json_t* ex = patchFromJson(j, t.s, tm);
+		json_t* back = patchToJson(t.s, tm, ex);
+		json_t* ff = json_object_get(back, "futureFeature");
+		check(ff && json_integer_value(json_object_get(ff, "lanes")) == 4, "SER-003 unknown keys from a newer version are written back");
+		json_decref(back);
+		json_decref(ex);
+		json_decref(j);
+	}
+	{
+		json_t* j = json_loads("{\"schema\":\"minotaur.patch\",\"version\":1,\"sequencer\":{\"banks\":[{\"gates\":\"1100\"}]}}", 0, nullptr);
+		Sequencer t(9);
+		SeqState before = t.s;
+		MenuSettings tm;
+		patchFromJson(j, t.s, tm);
+		check(t.s.banks[0].steps[0].gate && t.s.banks[0].steps[1].gate && !t.s.banks[0].steps[2].gate &&
+		          t.s.banks[0].length == before.banks[0].length && t.s.mode == before.mode && tm.oversample == 2,
+		      "SER-003 an older, sparse patch loads; missing fields keep their defaults");
+		json_decref(j);
+	}
+	{
+		json_t* j = json_loads("{\"schema\":\"minotaur.patch\",\"sequencer\":{\"mode\":9,\"scale\":99,\"banks\":[{\"length\":40,"
+		                       "\"cv\":[99,-1e9,\"x\",null,1.5]}],\"heads\":[{\"pos\":200}],\"rng\":{\"cvA\":{\"state\":\"1\",\"inc\":\"2\"}}},"
+		                       "\"settings\":{\"oversample\":3,\"character\":7,\"sources\":[5,2]}}",
+		                       0, nullptr);
+		Sequencer t(9);
+		SeqState before = t.s;
+		MenuSettings tm;
+		patchFromJson(j, t.s, tm);
+		const Step* st = t.s.banks[0].steps;
+		bool ok = st[0].cv == 5.f && st[1].cv == -5.f && st[2].cv == before.banks[0].steps[2].cv && st[4].cv == 1.5f;
+		ok &= t.s.mode == before.mode && t.s.scale == before.scale && t.s.banks[0].length == before.banks[0].length;
+		ok &= t.s.heads[0].pos == before.heads[0].pos;
+		ok &= t.s.cvRng[0].inc == before.cvRng[0].inc; // an even increment is not a valid PCG stream
+		ok &= tm.oversample == 2 && tm.character == Character::Clean && tm.source[0] == SourceKind::Internal &&
+		      tm.source[1] == SourceKind::External;
+		check(ok, "SER-003 damaged values are clamped or ignored, never trusted");
+		json_decref(j);
+	}
+	{
+		json_t* j = patchToJson(q.s, m, nullptr);
+		json_object_set_new(json_object_get(json_object_get(j, "sequencer"), "rng"), "algorithm", json_string("xoshiro-v9"));
+		Sequencer t(5);
+		Pcg32 before = t.s.cvRng[0];
+		MenuSettings tm;
+		std::string w;
+		json_t* ex = patchFromJson(j, t.s, tm, &w);
+		check(!w.empty() && t.s.cvRng[0].state == before.state && t.s.banks[0].steps[0].cv == q.s.banks[0].steps[0].cv,
+		      "SER-003 an unknown RNG algorithm warns and reseeds; the steps still load");
+		if (ex) json_decref(ex);
+		json_decref(j);
+	}
+	{
+		json_t* j = json_loads("{\"schema\":\"something.else\",\"sequencer\":{\"scale\":3}}", 0, nullptr);
+		Sequencer t(5);
+		MenuSettings tm;
+		std::string w;
+		patchFromJson(j, t.s, tm, &w);
+		check(!w.empty() && t.s.scale == kScaleMajor, "SER-003 another module's data is refused");
+		json_decref(j);
+	}
+	json_decref(j1);
+	std::printf("\n%d checks, %d failed\n", checks, failures);
+	return failures ? 1 : 0;
+}

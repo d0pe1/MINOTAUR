@@ -206,6 +206,14 @@ public:
 		st.gate = !st.gate;
 		if (st.gate) st.cv = s.cvRng[h].voltage();
 	}
+	// [EXT] Toggle any stored step directly (the panel grid), wherever the heads are. Like any
+	// OFF->ON, it draws a new voltage from that bank's stream.
+	void toggleStep(int bank, int i) {
+		if (bank < 0 || bank > 1 || i < 0 || i >= kBankSteps) return;
+		Step& st = s.banks[bank].steps[i];
+		st.gate = !st.gate;
+		if (st.gate) st.cv = s.cvRng[bank].voltage();
+	}
 	// BIT FLIP jack rising edge (Edge mode only).
 	void bitFlipEdge(int h) {
 		if (s.flipMode == FlipMode::Edge) s.heads[h].flipPending = true;
