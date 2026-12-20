@@ -25,7 +25,7 @@ being referenced; no Moog code, firmware, circuits or artwork are used.
 | M2 signal graph + CHARACTER | done: `voice.hpp`, `instrument.hpp`, 40 checks green, ~2.5 % of a core |
 | M3 VCV module | done: 52 HP panel, clickable step grid, 50 params / 25 inputs / 15 outputs, saves and reloads exactly; checked in Rack Pro 2.6.6 (sandbox) |
 | M5 workstation | done: per-step probability, ratchets, glide, conditions, up to 8 parameter locks; step editor; freeze, mutate, reverse, invert, drift; 8 snapshots with recall now / next step / next bar; undo |
-| M4 engines | VA (sine, triangle, PolyBLEP saw and pulse with PWM, thru-zero safe), FM (4 operators, 6 algorithms, feedback, per-operator decay) and modal (8–32 resonators, 5 materials, struck by steps, EXT jack excites) done; wavetable next |
+| M4 engines | done: VA (sine, triangle, PolyBLEP saw and pulse with PWM, thru-zero safe), FM (4 operators, 6 algorithms, feedback, per-operator decay), modal (8–32 resonators, 5 materials, struck by steps, EXT jack excites), wavetable (FDAM's band-limited banks: 8 built-in frames or your WAV / Serum tables, frame position) |
 | M6 agent/live | open |
 
 ![MINOTAUR panel](docs/img/panel.png)
@@ -115,7 +115,10 @@ Tools: [tools/tools.md](tools/tools.md).
   thru-zero FM from MOD still reaches a VA or FM slot 1; **Modal**: 8–32 resonators shaped
   as a string, bar, membrane, bell or glass, with decay, damping of the highs, brightness
   and inharmonicity, struck by every played step; its EXT jack excites it continuously, so
-  another module can make it sing), CHARACTER (Clean /
+  another module can make it sing; **Wavetable**: 8 built-in frames or a WAV / Serum table
+  you load, band-limited per octave, with a frame position; the built-in frames are
+  cosine-phased and peak-normalised as in FDAM, so a spiky frame such as Square plays
+  quieter than the sine), CHARACTER (Clean /
   Analog / Worn), a new analog
   unit, oversampling, mixer curve, folder model, FM tracking, MOD range, full CV range,
   filter on to high-pass, equal-power blend, limiter, clear, reseed.

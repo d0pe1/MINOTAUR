@@ -10,6 +10,7 @@
 #include "state_json.hpp"
 
 #include <atomic>
+#include <osdialog.h>
 #include <cstring>
 #include <memory>
 
@@ -258,6 +259,8 @@ struct Minotaur : Module {
 		menu.unitSeed = uint32_t(random::u32() & 0x7fffffff);
 		lastLen[0] = lastLen[1] = 8;
 		inst.engine.seq.randomizePattern(random::u64()); // a new module plays at once
+		wavetables(); // build the built-in bank here, never on the audio thread
+		for (auto& c : wtCur) c.store(nullptr);
 		for (int i = 0; i < kLockableParams; i++) { // locks and presets use param_map.hpp's ranges
 			float lo, hi;
 			paramRange(i, lo, hi);
@@ -265,6 +268,30 @@ struct Minotaur : Module {
 				WARN("MINOTAUR: param %d range differs from param_map.hpp", i);
 		}
 	}
+	// ---- wavetables: every bank loaded this session stays alive (a few MB at most), so the
+	// audio thread's raw pointer can never dangle when another file is picked.
+	std::vector<std::shared_ptr<const WavetableBank>> wtKeep;
+	std::atomic<const WavetableBank*> wtCur[2];
+	std::string wtError[2];
+	// UI thread (menu, patch load). An empty path or a file that won't load plays the built-in
+	// table; a missing file keeps its path, so the patch still names it (spec §7.2).
+	void setWavetable(int s, const std::string& path) {
+		menu.wtPath[s] = path;
+		wtError[s].clear();
+		if (path.empty()) {
+			wtCur[s].store(nullptr, std::memory_order_release);
+			return;
+		}
+		std::shared_ptr<const WavetableBank> b = loadWavetable(path, &wtError[s]);
+		if (!b) {
+			WARN("MINOTAUR: wavetable %s: %s (playing the built-in table)", path.c_str(), wtError[s].c_str());
+			wtCur[s].store(nullptr, std::memory_order_release);
+			return;
+		}
+		wtKeep.push_back(b);
+		wtCur[s].store(b.get(), std::memory_order_release);
+	}
+
 	~Minotaur() override {
 		if (extraJson) json_decref(extraJson);
 	}
@@ -286,6 +313,7 @@ struct Minotaur : Module {
 		q.setMode(SeqMode::Minotaur16);
 		q.randomizePattern(random::u64());
 		menu = MenuSettings();
+		for (int i = 0; i < 2; i++) setWavetable(i, "");
 		menu.unitSeed = uint32_t(random::u32() & 0x7fffffff);
 		lastLen[0] = lastLen[1] = 8;
 	}
@@ -364,6 +392,7 @@ struct Minotaur : Module {
 			float k[PARAMS_LEN];
 			for (int i = 0; i < PARAMS_LEN; i++) k[i] = pv(i);
 			voiceParamsFromKnobs(k, menu, inst.voiceParams);
+			for (int s = 0; s < 2; s++) inst.voiceParams.wtBank[s] = wtCur[s].load(std::memory_order_acquire);
 		};
 
 		// Jacks.
@@ -482,6 +511,7 @@ struct Minotaur : Module {
 			lastWofs[h] = s.heads[h].writeOffset;
 		}
 		lastScale = s.scale;
+		for (int i = 0; i < 2; i++) setWavetable(i, menu.wtPath[i]);
 		if (!loadWarning.empty()) WARN("MINOTAUR: %s", loadWarning.c_str());
 	}
 
@@ -1209,10 +1239,10 @@ struct MinotaurWidget : ModuleWidget {
 		// Index = SourceKind value (saved as such): keep the order.
 		static const std::vector<std::string> kSrc1 = {"Off (nothing computed)", "Internal oscillator (sine)", "External (EXT jack)",
 		                                               "VA oscillator (wave below)", "FM, 4 operators (below)",
-		                                               "Modal resonator (struck; EXT jack excites)"};
+		                                               "Modal resonator (struck; EXT jack excites)", "Wavetable (below)"};
 		static const std::vector<std::string> kSrc2 = {"Off (nothing computed)", "Internal oscillator (triangle)", "External (EXT jack)",
 		                                               "VA oscillator (wave below)", "FM, 4 operators (below)",
-		                                               "Modal resonator (struck; EXT jack excites)"};
+		                                               "Modal resonator (struck; EXT jack excites)", "Wavetable (below)"};
 		static const std::vector<std::string> kWaves = {"Sine", "Triangle", "Saw", "Pulse"};
 		for (int s = 0; s < 2; s++) {
 			menu->addChild(createIndexSubmenuItem(s == 0 ? "Source 1 (VCO)" : "Source 2 (MOD)", s == 0 ? kSrc1 : kSrc2,
@@ -1239,6 +1269,25 @@ struct MinotaurWidget : ModuleWidget {
 				                                 sm->addChild(new SettingSlider(&p->brightness, "Brightness", 0.f, 1.f, 0.5f));
 				                                 sm->addChild(new SettingSlider(&p->stretch, "Inharmonicity", 0.f, 1.f, 0.f));
 			                                 }));
+			menu->addChild(createSubmenuItem(
+			    string::f("Source %d wavetable", s + 1), m->menu.source[s] == SourceKind::Wavetable ? "" : "not selected", [=](Menu* sm) {
+				    const std::string& path = m->menu.wtPath[s];
+				    std::string shown = path.empty() ? "Built-in (8 frames)" : system::getFilename(path);
+				    if (!m->wtError[s].empty()) shown += " (missing: built-in plays)";
+				    sm->addChild(createMenuLabel("Table: " + shown));
+				    sm->addChild(new SettingSlider(&m->menu.wtPos[s], "Position (frame)", 0.f, 1.f, 0.f));
+				    sm->addChild(createMenuItem("Load WAV table...", "", [=]() {
+					    // Serum tables, plain single cycles, or any WAV cut into 2048-sample frames.
+					    osdialog_filters* filters = osdialog_filters_parse("WAV:wav");
+					    char* p = osdialog_file(OSDIALOG_OPEN, nullptr, nullptr, filters);
+					    osdialog_filters_free(filters);
+					    if (p) {
+						    m->setWavetable(s, p);
+						    std::free(p);
+					    }
+				    }));
+				    sm->addChild(createMenuItem("Use the built-in table", "", [=]() { m->setWavetable(s, ""); }, path.empty()));
+			    }));
 		}
 		menu->addChild(createIndexSubmenuItem("Character", {"Clean (exact)", "Analog", "Worn"}, [=]() { return int(m->menu.character); },
 		                                      [=](int i) { m->menu.character = Character(i); }));

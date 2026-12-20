@@ -12,6 +12,7 @@
 // Units: ±1 inside = ±5 V at the jacks. Envelopes 0..1 inside = 0..8 V.
 #pragma once
 #include "oversample.hpp"
+#include "wavetable.hpp"
 
 #include <cmath>
 #include <cstdint>
@@ -23,8 +24,41 @@ constexpr float kC4 = 261.6256f;
 
 // Saved as integers: append only. Internal = the Labyrinth-style source (slot 1 sine, slot 2
 // triangle). Va = a virtual-analog oscillator with a selectable wave (M4a).
-enum class SourceKind : uint8_t { Off = 0, Internal = 1, External = 2, Va = 3, Fm = 4, Modal = 5 };
-constexpr int kSourceKinds = 6;
+enum class SourceKind : uint8_t { Off = 0, Internal = 1, External = 2, Va = 3, Fm = 4, Modal = 5, Wavetable = 6 };
+constexpr int kSourceKinds = 7;
+
+// ---- Wavetable engine (M4d): FDAM's band-limited banks (wavetable.hpp). The frame position
+// morphs between neighbouring frames; the mip level follows |phase step|, so thru-zero FM is
+// fine. A null bank means the built-in one.
+inline float wtSample(const WavetableBank& b, float pos, double ph, double inc) {
+	const int nf = b.frames();
+	const float p = (pos < 0.f ? 0.f : (pos > 1.f ? 1.f : pos)) * float(nf - 1);
+	int fr = int(p);
+	float frMix = p - float(fr);
+	if (fr >= nf - 1) {
+		fr = nf - 1;
+		frMix = 0.f;
+	}
+	// Level m+1 holds harmonics up to 512 >> (m+1): below Nyquist while log2(1024 |inc|) <= m+1.
+	const float ai = float(inc < 0.0 ? -inc : inc);
+	const float lv = ai > 0.f ? std::log2(1024.f * ai) : -1.f;
+	int level = 0;
+	float lMix = 0.f;
+	if (lv >= 0.f) {
+		const int m = int(lv);
+		level = m + 1;
+		lMix = lv - float(m);
+		if (level >= WavetableBank::kLevels - 1) {
+			level = WavetableBank::kLevels - 2;
+			lMix = 1.f;
+		}
+	}
+	const float phf = float(ph);
+	const float a = (1.f - lMix) * b.sample(fr, level, phf) + lMix * b.sample(fr, level + 1, phf);
+	if (frMix == 0.f) return a;
+	const float c = (1.f - lMix) * b.sample(fr + 1, level, phf) + lMix * b.sample(fr + 1, level + 1, phf);
+	return a + (c - a) * frMix;
+}
 
 // ---- Modal engine (M4c): a bank of two-pole resonators, struck by every played step and
 // optionally excited continuously by the slot's EXT jack (EXCITE IN, spec §7.2). ----------
@@ -164,6 +198,9 @@ struct VoiceParams {
 	float vaPw[2] = {0.5f, 0.5f};                   // [EXT] its pulse width, 0.05 .. 0.95
 	FmParams fm[2];                                 // [EXT] an FM slot's operators
 	ModalParams modal[2];                           // [EXT] a modal slot's resonators
+	float wtPos[2] = {0.f, 0.f};                    // [EXT] a wavetable slot's frame position 0..1
+	const WavetableBank* wtBank[2] = {nullptr, nullptr}; // its table; null = built-in. Owned by the caller,
+	                                                     // which keeps it alive while it is set here.
 	float vcoFreq = 0.5f;              // vcoKnobHz(): 6.875 Hz .. 1760 Hz, noon 110 Hz
 	float modFreq = 0.5f;               // modKnobHz(modRange)
 	ModRange modRange = ModRange::Audio; // [EXT]
@@ -357,6 +394,9 @@ public:
 		const bool va1 = P.source[0] == SourceKind::Va, va2 = P.source[1] == SourceKind::Va;
 		const bool fm1 = P.source[0] == SourceKind::Fm, fm2 = P.source[1] == SourceKind::Fm;
 		const bool md1 = P.source[0] == SourceKind::Modal, md2 = P.source[1] == SourceKind::Modal;
+		const bool wt1 = P.source[0] == SourceKind::Wavetable, wt2 = P.source[1] == SourceKind::Wavetable;
+		const WavetableBank& wb1 = P.wtBank[0] ? *P.wtBank[0] : wavetables();
+		const WavetableBank& wb2 = P.wtBank[1] ? *P.wtBank[1] : wavetables();
 		if (md1) modalCoefs(mdS[0], P.modal[0], f1, srO);
 		if (md2) modalCoefs(mdS[1], P.modal[1], f2, srO);
 		const float strike = in.eg1Trig > 0.f ? in.eg1Trig : 0.f; // every played step strikes a modal slot
@@ -373,7 +413,7 @@ public:
 		const float pw2 = P.vaPw[1] < 0.05f ? 0.05f : (P.vaPw[1] > 0.95f ? 0.95f : P.vaPw[1]);
 		const float fmD = clamp01(P.fmAmt);
 		// FM needs a phase-accumulating carrier: an external or silent slot 1 can't take it.
-		o.fmApplicable = fmD <= 0.f || int1 || va1 || P.source[0] == SourceKind::Fm;
+		o.fmApplicable = fmD <= 0.f || int1 || va1 || P.source[0] == SourceKind::Fm || P.source[0] == SourceKind::Wavetable;
 		const float dev = fmD * fmD * (P.fmTracks ? 4.f * f1 : 2000.f); // Hz per unit of MOD
 		const bool syncEdge = syncSchmitt(in.syncGate);
 
@@ -434,13 +474,14 @@ public:
 				s2 = fmSample(fmS[1], P.fm[1], double(f2 * dto), fmCoef[1], fmTrig && k == 0);
 				if (amt > 0.f) s2 = an.vco(1, s2, amt, slewA);
 				o.sourceSamples = ++sourceCount;
-			} else if (int2 || va2) {
+			} else if (int2 || va2 || wt2) {
 				if (syncEdge && k == 0) ph2 = 0.0;
 				const double d2 = double(f2 * dto), a2 = ph2;
 				ph2 += d2;
 				ph2 -= std::floor(ph2);
-				s2 = int2 ? 1.f - 4.f * std::fabs(float(ph2) - 0.5f) // -1 at phase 0, +1 at 0.5
-				          : vaSample(P.vaWave[1], a2, ph2, d2, pw2, true);
+				s2 = int2  ? 1.f - 4.f * std::fabs(float(ph2) - 0.5f) // -1 at phase 0, +1 at 0.5
+				     : wt2 ? wtSample(wb2, P.wtPos[1], ph2, d2)
+				           : vaSample(P.vaWave[1], a2, ph2, d2, pw2, true);
 				if (amt > 0.f) s2 = an.vco(1, s2, amt, slewA);
 				o.sourceSamples = ++sourceCount;
 			} else if (P.source[1] == SourceKind::External) {
@@ -457,11 +498,13 @@ public:
 				s1 = fmSample(fmS[0], P.fm[0], double((f1 + dev * s2) * dto), fmCoef[0], fmTrig && k == 0);
 				if (amt > 0.f) s1 = an.vco(0, s1, amt, slewA);
 				o.sourceSamples = ++sourceCount;
-			} else if (int1 || va1) {
+			} else if (int1 || va1 || wt1) {
 				const double d1 = double((f1 + dev * s2) * dto), a1 = ph1;
 				ph1 += d1;
 				ph1 -= std::floor(ph1);
-				s1 = int1 ? std::sin(kTwoPi * float(ph1)) : vaSample(P.vaWave[0], a1, ph1, d1, pw1, dev == 0.f);
+				s1 = int1  ? std::sin(kTwoPi * float(ph1))
+				     : wt1 ? wtSample(wb1, P.wtPos[0], ph1, d1)
+				           : vaSample(P.vaWave[0], a1, ph1, d1, pw1, dev == 0.f);
 				if (amt > 0.f) s1 = an.vco(0, s1, amt, slewA);
 				o.sourceSamples = ++sourceCount;
 			} else if (P.source[0] == SourceKind::External) {

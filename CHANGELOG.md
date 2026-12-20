@@ -1,5 +1,25 @@
 # Changelog
 
+## 2.1.0 (2026-12-20)
+
+Four new source engines, chosen per slot in the right-click Source menus (old patches keep
+their sources and sound the same):
+
+- **VA**: sine, triangle, saw and pulse with pulse width; saw and pulse band-limited with
+  PolyBLEP whose corrections follow the phase in either direction, so thru-zero FM stays
+  clean. At the default 2x oversampling a 3.5 kHz saw's audible alias is at −89 dB.
+- **FM**: 4 operators in 6 algorithms (stable IDs), feedback on the top operator through a
+  one-sample delay, and per operator a ratio, a level or index, and a decay that every
+  played step restarts. Thru-zero FM from MOD reaches every operator.
+- **Modal**: 8–32 resonators shaped as a string, bar, membrane, bell or glass, with decay,
+  damping of the high modes, brightness and inharmonicity. Every played step strikes it;
+  the slot's EXT jack excites it continuously.
+- **Wavetable**: FDAM's band-limited banks: 8 built-in frames or a WAV / Serum table you
+  load, with a frame position. A missing file plays the built-in table and keeps its path.
+
+Fixes: an FM operator set to "held" after its envelope had died stayed silent until the
+next step.
+
 ## 2.0.0 (2026-12-20, first release)
 
 Rack 2 plugins number their versions 2.x.y, so the first release is 2.0.0.

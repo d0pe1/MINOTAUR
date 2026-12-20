@@ -119,6 +119,7 @@ inline void voiceParamsFromKnobs(const float* k, const MenuSettings& m, VoicePar
 		vp.vaPw[i] = m.vaPw[i];
 		vp.fm[i] = m.fm[i];
 		vp.modal[i] = m.modal[i];
+		vp.wtPos[i] = m.wtPos[i]; // the bank pointer is the caller's (the module loads the file)
 	}
 	vp.vcoFreq = k[pid::VCO_FREQ];
 	vp.vcoEg1Amt = k[pid::VCO_EG];

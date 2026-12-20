@@ -464,23 +464,36 @@ static void testVa() {
 	for (int i = 0; i < 4800; i++) d = std::fmax(d, std::fabs(a[i].vco - b[i].vco));
 	check(d < 1e-4, "VA sine is the classic sine", d, 1e-4);
 
-	// Saw at f0 = 3517 Hz, no oversampling: harmonic 7 (24619 Hz) folds to 23381 Hz. PolyBLEP
+	// Saw at f0 = 3517 Hz, no oversampling. PolyBLEP
 	// must keep that alias far under a naive saw's.
 	const double f0 = 3517.0;
 	V.vaWave[0] = VaWave::Saw;
-	V.vcoFreq = float(std::log2(f0 / 6.875) / 8.0);
-	auto saw = vco(render(V, 48000));
+	// The knob tops out at 1.76 kHz: 110 Hz on the knob plus V/OCT gets to f0 (it once silently
+	// clamped, so the "3.5 kHz" saw was 1.76 kHz and the comparison was meaningless).
+	V.vcoFreq = 0.5f;
+	const float up = float(std::log2(f0 / 110.0));
+	auto saw = vco(render(V, 48000, [=](int, VoiceIn& in) { in.vcoPitch = up; }));
 	std::vector<double> naive(48000);
 	double ph = 0.0;
-	const double f = 6.875 * std::exp2(8.0 * double(V.vcoFreq));
+	const double f = f0;
 	for (int i = 0; i < 48000; i++) {
 		ph += f / SR;
 		ph -= std::floor(ph);
 		naive[i] = 5.0 * (2.0 * ph - 1.0);
 	}
-	const double alias = 48000.0 - 7.0 * f, fund = tone(saw, f, SR);
+	// Harmonic 9 (31.7 kHz) folds to 16.3 kHz: an alias you can hear. (Harmonic 7 folds to 23.4
+	// kHz, above hearing and inside the 2x decimator's transition band: the wrong thing to judge.)
+	const double alias = 9.0 * f - 48000.0, fund = tone(saw, f, SR);
 	const double blepDb = 20 * std::log10(tone(saw, alias, SR) / fund), naiveDb = 20 * std::log10(tone(naive, alias, SR) / tone(naive, f, SR));
-	check(blepDb < naiveDb - 10.0, "VA saw: the folded 7th harmonic is >10 dB under a naive saw's", blepDb, naiveDb);
+	// A two-sample PolyBLEP alone helps least near Nyquist; 2x oversampling does the rest.
+	check(blepDb < naiveDb - 6.0, "VA saw at 3.5 kHz, 1x: the 9th harmonic folded to 16.3 kHz is >6 dB under a naive saw's", blepDb, naiveDb);
+	{ // At the module's default 2x oversampling that harmonic is filtered before it can fold.
+		VoiceParams V2 = V;
+		V2.oversample = 2;
+		auto s2 = vco(render(V2, 48000, [=](int, VoiceIn& in) { in.vcoPitch = up; }));
+		const double db2 = 20 * std::log10(tone(s2, alias, SR) / tone(s2, f, SR));
+		check(db2 < -50.0, "VA saw at 3.5 kHz, 2x (default): the 9th harmonic folded to 16.3 kHz < -50 dB", db2, -50.0);
+	}
 
 	V.vcoFreq = 0.45f;
 	V.vaWave[0] = VaWave::Pulse;
@@ -636,7 +649,76 @@ static void testModal() {
 	check(!render(F, 480).back().fmApplicable, "modal slot 1 reports FM as not applicable");
 }
 
+// M4d: the wavetable source (FDAM's banks).
+static void testWavetable() {
+	std::printf("\n-- wavetable source --\n");
+	VoiceParams P;
+	P.oversample = 1;
+	P.vcoFreq = 0.5f; // 110 Hz
+	P.source[0] = SourceKind::Wavetable;
+	const double f = 110.0;
+	const int per = int(SR / f * 16.0 + 0.5);
+	auto vco = [](const std::vector<VoiceOut>& o) {
+		std::vector<double> x;
+		for (auto& v : o) x.push_back(v.vco);
+		return x;
+	};
+	P.wtPos[0] = 0.f; // built-in frame 1: sine
+	auto s = vco(render(P, per));
+	check(tone(s, f, SR) > 1000.0 * tone(s, 2.0 * f, SR), "wavetable, built-in frame 1: a sine", tone(s, f, SR), tone(s, 2.0 * f, SR));
+	P.wtPos[0] = 2.f / 7.f; // frame 3: saw
+	auto w = vco(render(P, per));
+	const double h2 = tone(w, 2.0 * f, SR) / tone(w, f, SR), h5 = tone(w, 5.0 * f, SR) / tone(w, f, SR);
+	check(std::fabs(h2 - 0.5) < 0.02 && std::fabs(h5 - 0.2) < 0.02, "wavetable, built-in Saw frame: harmonics at 1/n", h2, h5);
+
+	// High up, the mip level drops the harmonics that would fold: at 3.5 kHz, harmonic 7
+	// (24.6 kHz) must not appear folded at 23.4 kHz.
+	P.vcoFreq = 0.5f; // 110 Hz on the knob (its top is 1.76 kHz), V/OCT takes it to 3517 Hz
+	const double fh = 3517.0;
+	auto hi = vco(render(P, 48000, [](int, VoiceIn& in) { in.vcoPitch = float(std::log2(3517.0 / 110.0)); }));
+	check(20 * std::log10(tone(hi, 48000.0 - 7.0 * fh, SR) / tone(hi, fh, SR)) < -60.0, "wavetable at 3.5 kHz: no folded 7th harmonic (< -60 dB)",
+	      20 * std::log10(tone(hi, 48000.0 - 7.0 * fh, SR) / tone(hi, fh, SR)), -60.0);
+
+	// A user table from a WAV file: one single cycle of a square, written here.
+	const std::string path = "build/test_wt_square.wav";
+	{
+		std::vector<float> cyc(600);
+		for (int i = 0; i < 600; i++) cyc[size_t(i)] = i < 300 ? 0.8f : -0.8f;
+		FILE* fp = std::fopen(path.c_str(), "wb");
+		const uint32_t bytes = 600 * 4, riff = 36 + bytes, fl = 16, rate = 48000, br = rate * 4;
+		const uint16_t fmt = 3, ch = 1, al = 4, bits = 32;
+		std::fwrite("RIFF", 1, 4, fp);
+		std::fwrite(&riff, 4, 1, fp);
+		std::fwrite("WAVEfmt ", 1, 8, fp);
+		std::fwrite(&fl, 4, 1, fp);
+		std::fwrite(&fmt, 2, 1, fp);
+		std::fwrite(&ch, 2, 1, fp);
+		std::fwrite(&rate, 4, 1, fp);
+		std::fwrite(&br, 4, 1, fp);
+		std::fwrite(&al, 2, 1, fp);
+		std::fwrite(&bits, 2, 1, fp);
+		std::fwrite("data", 1, 4, fp);
+		std::fwrite(&bytes, 4, 1, fp);
+		std::fwrite(cyc.data(), 4, 600, fp);
+		std::fclose(fp);
+	}
+	std::string err;
+	auto bank = loadWavetable(path, &err);
+	check(bank && bank->frames() == 1, ("a single-cycle WAV loads as a one-frame table " + err).c_str());
+	if (bank) {
+		VoiceParams U = P;
+		U.vcoFreq = 0.5f;
+		U.wtBank[0] = bank.get();
+		auto q = vco(render(U, per));
+		const double e2 = tone(q, 2.0 * f, SR) / tone(q, f, SR), e3 = tone(q, 3.0 * f, SR) / tone(q, f, SR);
+		check(e2 < 0.01 && std::fabs(e3 - 1.0 / 3.0) < 0.03, "the user square plays: odd harmonics at 1/n, no even ones", e2, e3);
+	}
+	auto missing = loadWavetable("build/does_not_exist.wav", &err);
+	check(!missing && !err.empty(), "a missing file is an error, not a crash (the module then plays the built-in table)");
+}
+
 int main() {
+	testWavetable();
 	testModal();
 	testFm();
 	testVa();

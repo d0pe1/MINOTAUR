@@ -35,6 +35,8 @@ struct MenuSettings {
 	float vaPw[2] = {0.5f, 0.5f};                   // its pulse width
 	FmParams fm[2];                                 // an FM source slot's operators
 	ModalParams modal[2];                           // a modal source slot's resonators
+	float wtPos[2] = {0.f, 0.f};                    // a wavetable slot's frame position
+	std::string wtPath[2];                          // its WAV file; empty = the built-in table
 	bool unipolar = false, resetRecallsBuffer = false;
 };
 
@@ -355,6 +357,9 @@ inline json_t* menuToJson(const MenuSettings& m) {
 		                                    double(p.decay), "damping", double(p.damping), "brightness", double(p.brightness), "stretch",
 		                                    double(p.stretch)));
 	json_object_set_new(o, "modal", md);
+	json_t* wt = json_array();
+	for (int i = 0; i < 2; i++) json_array_append_new(wt, json_pack("{s:f,s:s}", "pos", double(m.wtPos[i]), "path", m.wtPath[i].c_str()));
+	json_object_set_new(o, "wavetable", wt);
 	json_object_set_new(o, "filterHp", json_boolean(m.filterHp));
 	json_object_set_new(o, "blendEqualPower", json_boolean(m.blendEqualPower));
 	json_object_set_new(o, "limiter", json_boolean(m.limiter));
@@ -428,6 +433,14 @@ inline void menuFromJson(json_t* o, MenuSettings& m) {
 			unit("damping", p.damping);
 			unit("brightness", p.brightness);
 			unit("stretch", p.stretch);
+		}
+	if (json_t* wt = json_object_get(o, "wavetable"); json_is_array(wt))
+		for (int s = 0; s < 2 && s < int(json_array_size(wt)); s++) {
+			json_t* j = json_array_get(wt, size_t(s));
+			json_t* pos = json_object_get(j, "pos");
+			json_t* path = json_object_get(j, "path");
+			if (json_is_number(pos) && json_number_value(pos) >= 0.0 && json_number_value(pos) <= 1.0) m.wtPos[s] = float(json_number_value(pos));
+			if (json_is_string(path)) m.wtPath[s] = json_string_value(path);
 		}
 	getBool(o, "filterHp", m.filterHp);
 	getBool(o, "blendEqualPower", m.blendEqualPower);

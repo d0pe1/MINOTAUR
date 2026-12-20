@@ -40,7 +40,8 @@ static bool sameMenu(const MenuSettings& a, const MenuSettings& b) {
 	       a.unipolar == b.unipolar && a.resetRecallsBuffer == b.resetRecallsBuffer && a.glideTime == b.glideTime &&
 	       a.vaWave[0] == b.vaWave[0] && a.vaWave[1] == b.vaWave[1] && a.vaPw[0] == b.vaPw[0] && a.vaPw[1] == b.vaPw[1] &&
 	       sameFm(a.fm[0], b.fm[0]) && sameFm(a.fm[1], b.fm[1]) && a.modal[0].material == b.modal[0].material &&
-	       a.modal[0].modes == b.modal[0].modes && a.modal[0].stretch == b.modal[0].stretch && a.modal[1].decay == b.modal[1].decay;
+	       a.modal[0].modes == b.modal[0].modes && a.modal[0].stretch == b.modal[0].stretch && a.modal[1].decay == b.modal[1].decay &&
+	       a.wtPos[1] == b.wtPos[1] && a.wtPath[0] == b.wtPath[0];
 }
 
 static bool sameFuture(Sequencer a, Sequencer b, int ticks) {
@@ -117,6 +118,8 @@ int main() {
 	m.modal[0].material = 3;
 	m.modal[0].modes = 24;
 	m.modal[0].stretch = 0.375f;
+	m.wtPos[1] = 0.625f;
+	m.wtPath[0] = "C:/tables/x.wav";
 
 	// SER-001: save -> load -> save is identical, and the loaded state has the same future.
 	json_t* j1 = patchToJson(q.s, m, nullptr);
