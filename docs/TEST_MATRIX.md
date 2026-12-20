@@ -36,7 +36,7 @@ behind each check: [LABYRINTH_REFERENCE.md](LABYRINTH_REFERENCE.md).
 | DSP-006 | green (M2) | Thru-zero FM at 4x carrier deviation ends on the same phase as no FM over whole MOD periods; bounded |
 | DSP-007, 008, 010, 011 | open | M4 (modal, wavetable, graph feedback, alias metrics) |
 | DSP-009 | green (M2) | Clean/Analog/Worn x LP/BP/HP: sweeps at full resonance with ±10 V noise bursts stay finite and within ±6 V; Analog self-oscillates from silence |
-| DSP-012 | green (M2) | 1000 ORDER changes at random samples: largest step 0.46 V vs 0.42 V in steady playing (5 ms crossfade) |
+| DSP-012 | green (M3+) | ORDER changes at random samples, VCO at 63 / 110 / 182 Hz, plus ~6900 changes 50–300 samples apart: largest step ≤ 1.12× the steady signal's own. One VCW/VCF pair per ORDER, outputs crossfaded over 15 ms. The earlier input-routing fade looped VCW→VCF→VCW mid-fade (63 Hz failed) and jumped 2.6 V when a change interrupted a fade. |
 | RT-001 | open | process() allocates nothing by construction (fixed arrays, no locks; UI commands through a lock-free queue); no instrumented proof yet |
 | RT-002 | partial (M2) | Instrument at 48 kHz, 2x oversampling, sequencer running: 2.4 % (Clean) / 2.9 % (Analog) of one core; block-size and rate sweep in M3 |
 | SER-001 | green (M3) | `tests/test_state.cpp`: save → load → save identical; settings, BUFFER and RNG states survive; the reloaded state plays the same 20k steps. In Rack (rackhost, sandbox): state saved, reloaded, continued exactly |

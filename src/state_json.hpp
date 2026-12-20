@@ -26,7 +26,9 @@ struct MenuSettings {
 	int oversample = 2;
 	SatModel sat = SatModel::Soft;
 	FoldModel foldModel = FoldModel::Smooth;
-	bool fmTracks = true, modWide = false, filterHp = false, blendEqualPower = false, limiter = true;
+	bool fmTracks = true, filterHp = false, blendEqualPower = false, limiter = true;
+	ModRange modRange = ModRange::Audio;
+	bool fullCvRange = false; // CV RANGE knob reaches ±5 V instead of ±2 V
 	bool unipolar = false, resetRecallsBuffer = false;
 };
 
@@ -230,7 +232,8 @@ inline json_t* menuToJson(const MenuSettings& m) {
 	json_object_set_new(o, "mixerCurve", json_integer(int(m.sat)));
 	json_object_set_new(o, "foldModel", json_integer(int(m.foldModel)));
 	json_object_set_new(o, "fmTracks", json_boolean(m.fmTracks));
-	json_object_set_new(o, "modWide", json_boolean(m.modWide));
+	json_object_set_new(o, "modRange", json_integer(int(m.modRange)));
+	json_object_set_new(o, "fullCvRange", json_boolean(m.fullCvRange));
 	json_object_set_new(o, "filterHp", json_boolean(m.filterHp));
 	json_object_set_new(o, "blendEqualPower", json_boolean(m.blendEqualPower));
 	json_object_set_new(o, "limiter", json_boolean(m.limiter));
@@ -253,7 +256,13 @@ inline void menuFromJson(json_t* o, MenuSettings& m) {
 	getInt(o, "mixerCurve", m.sat, 0, 3);
 	getInt(o, "foldModel", m.foldModel, 0, 1);
 	getBool(o, "fmTracks", m.fmTracks);
-	getBool(o, "modWide", m.modWide);
+	{ // before "modRange" the MOD knob was always the LFO span, "modWide" extending it
+		bool wide = false;
+		getBool(o, "modWide", wide);
+		if (json_object_get(o, "modWide")) m.modRange = wide ? ModRange::Wide : ModRange::Lfo;
+	}
+	getInt(o, "modRange", m.modRange, 0, 2);
+	getBool(o, "fullCvRange", m.fullCvRange);
 	getBool(o, "filterHp", m.filterHp);
 	getBool(o, "blendEqualPower", m.blendEqualPower);
 	getBool(o, "limiter", m.limiter);

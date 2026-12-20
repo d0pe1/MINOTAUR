@@ -24,6 +24,21 @@ struct ScaleQuantity : ParamQuantity {
 	}
 };
 
+// MOD frequency: the Hz shown and typed follow the right-click MOD range.
+struct ModFreqQuantity : ParamQuantity {
+	const ModRange* range = nullptr;
+	ModRange r() const { return range ? *range : ModRange::Audio; }
+	float getDisplayValue() override { return modKnobHz(getValue(), r()); }
+	void setDisplayValue(float hz) override { setValue(modKnobFromHz(hz, r())); }
+};
+// CV RANGE: shown as the ± volts it reaches (±2 V, or ±5 V with "full CV range").
+struct CvRangeQuantity : ParamQuantity {
+	const bool* full = nullptr;
+	float scale() const { return (full && *full) ? 5.f : 2.f; }
+	float getDisplayValue() override { return getValue() * scale(); }
+	void setDisplayValue(float v) override { setValue(clamp(v / scale(), 0.f, 1.f)); }
+};
+
 enum class Op : uint8_t { Toggle, SetMode, Clear, Reseed, Reset, BufferSave, BufferRecall, RotateReset, WriteReset, ChainSnap };
 struct Cmd {
 	Op op;
@@ -77,10 +92,10 @@ struct Minotaur : Module {
 
 	Minotaur() : inst(random::u64(), 48000.f) {
 		config(PARAMS_LEN, INPUTS_LEN, OUTPUTS_LEN, LIGHTS_LEN);
-		configParam(VCO_FREQ_PARAM, 0.f, 1.f, 0.5f, "VCO frequency", " Hz", 250.f, 20.f);
+		configParam(VCO_FREQ_PARAM, 0.f, 1.f, 0.5f, "VCO frequency", " Hz", 256.f, 6.875f); // = vcoKnobHz()
 		configParam(VCO_EG_PARAM, -1.f, 1.f, 0.f, "VCO EG1 amount", " %", 0.f, 100.f);
 		configParam(VCO_SEQ_PARAM, 0.f, 1.f, 0.f, "VCO SEQ1 amount (full = 1 V/oct, quantized)", " %", 0.f, 100.f);
-		configParam(MOD_FREQ_PARAM, 0.f, 1.f, 0.5f, "MOD frequency", " Hz", 26000.f, 0.05f);
+		configParam<ModFreqQuantity>(MOD_FREQ_PARAM, 0.f, 1.f, 0.5f, "MOD frequency", " Hz")->range = &menu.modRange;
 		configParam(MOD_EG_PARAM, -1.f, 1.f, 0.f, "MOD EG1 amount", " %", 0.f, 100.f);
 		configParam(MOD_SEQ_PARAM, 0.f, 1.f, 0.f, "MOD SEQ2 amount (full = 1 V/oct, quantized)", " %", 0.f, 100.f);
 		configParam(FM_PARAM, 0.f, 1.f, 0.f, "MOD -> VCO thru-zero FM", " %", 0.f, 100.f);
@@ -107,7 +122,7 @@ struct Minotaur : Module {
 		configParam(EG_MIX_PARAM, 0.f, 1.f, 0.5f, "EG trigger mix (SEQ1 / SEQ2)", " %", 0.f, 100.f);
 		for (int h = 0; h < 2; h++) {
 			configParam(CORRUPT1_PARAM + h, 0.f, 1.f, 0.f, string::f("SEQ%d corrupt", h + 1), " %", 0.f, 100.f);
-			configParam(RANGE1_PARAM + h, 0.f, 1.f, 0.f, string::f("SEQ%d CV range", h + 1), " %", 0.f, 100.f);
+			configParam<CvRangeQuantity>(RANGE1_PARAM + h, 0.f, 1.f, 0.f, string::f("SEQ%d CV range (±)", h + 1), " V")->full = &menu.fullCvRange;
 			configParam(LENGTH1_PARAM + h, 1.f, 16.f, 8.f, string::f("SEQ%d length", h + 1), " steps")->snapEnabled = true;
 			configParam(WOFS1_PARAM + h, 0.f, 15.f, 0.f, string::f("SEQ%d write head offset", h + 1), " steps")->snapEnabled = true;
 			configButton(FLIP1_PARAM + h, string::f("SEQ%d bit flip (at the write head)", h + 1));
@@ -261,7 +276,7 @@ struct Minotaur : Module {
 		sp.tempoHz = kTempoMinHz * std::pow(kTempoRatio, params[TEMPO_PARAM].getValue());
 		for (int h = 0; h < 2; h++) {
 			sp.corrupt[h] = clamp(params[CORRUPT1_PARAM + h].getValue() + inputs[CORRUPT1_INPUT + h].getVoltage() / 10.f, 0.f, 1.f);
-			sp.range[h] = params[RANGE1_PARAM + h].getValue();
+			sp.range[h] = cvRangeScale(params[RANGE1_PARAM + h].getValue(), menu.fullCvRange);
 		}
 		sp.egTrigMix = params[EG_MIX_PARAM].getValue();
 		sp.unipolar = menu.unipolar;
@@ -277,7 +292,7 @@ struct Minotaur : Module {
 		vp.modFreq = params[MOD_FREQ_PARAM].getValue();
 		vp.modEg1Amt = params[MOD_EG_PARAM].getValue();
 		vp.modSeqAmt = params[MOD_SEQ_PARAM].getValue();
-		vp.modWide = menu.modWide;
+		vp.modRange = menu.modRange;
 		vp.fmAmt = params[FM_PARAM].getValue();
 		vp.fmTracks = menu.fmTracks;
 		vp.vcoLvl = params[VCO_LVL_PARAM].getValue();
@@ -752,7 +767,10 @@ struct MinotaurWidget : ModuleWidget {
 		menu->addChild(createIndexSubmenuItem("Wavefolder", {"Smooth", "Sharp (breakpoints)"}, [=]() { return int(m->menu.foldModel); },
 		                                      [=](int i) { m->menu.foldModel = FoldModel(i); }));
 		menu->addChild(createBoolPtrMenuItem("FM depth follows the VCO's pitch", "", &m->menu.fmTracks));
-		menu->addChild(createBoolPtrMenuItem("MOD wide range (to 5 kHz)", "", &m->menu.modWide));
+		menu->addChild(createIndexSubmenuItem("MOD range",
+		                                      {"Audio (7 Hz - 1.8 kHz, like the VCO)", "LFO (0.05 Hz - 1.3 kHz, Labyrinth)", "Wide (0.05 Hz - 5 kHz)"},
+		                                      [=]() { return int(m->menu.modRange); }, [=](int i) { m->menu.modRange = ModRange(i); }));
+		menu->addChild(createBoolPtrMenuItem("Full CV range (knob reaches ±5 V, not ±2 V)", "", &m->menu.fullCvRange));
 		menu->addChild(createBoolPtrMenuItem("Filter mode runs on to high-pass", "", &m->menu.filterHp));
 		menu->addChild(createBoolPtrMenuItem("Equal-power blend", "", &m->menu.blendEqualPower));
 		menu->addChild(createBoolPtrMenuItem("Output soft limiter", "", &m->menu.limiter));

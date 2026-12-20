@@ -79,13 +79,20 @@ Tools: [tools/tools.md](tools/tools.md).
   (about half the steps on), so it plays as soon as RUN is on; Rack's *Randomize* rolls a
   new pattern and a new future. CORRUPT below noon only renews the voltages of steps that
   are on; above noon it also turns steps on and off.
-- **Per sequencer**: CORRUPT, CV RANGE, LENGTH (1–16), WRITE (write-head offset), FLIP and
-  SHIFT buttons. **CHAIN** joins both memories into one (32 steps; 16 in Classic).
+- **Per sequencer**: CORRUPT, CV RANGE (up to ±2 V, i.e. ±2 octaves; ±5 V with *Full CV
+  range*), LENGTH (1–16), WRITE (write-head offset), FLIP and SHIFT buttons. **CHAIN**
+  joins both memories into one (32 steps; 16 in Classic).
+- **Pitch**: VCO 7 Hz – 1.76 kHz with noon at 110 Hz (A2). MOD has three ranges
+  (right-click): *Audio* (default, the same as the VCO, so FM at equal knobs is 1:1), *LFO*
+  (0.05 Hz – 1.3 kHz, the Labyrinth's) and *Wide* (to 5 kHz). The Labyrinth's own ranges
+  put noon at ~316 Hz with an 8 Hz MOD, which made the default patch squeal.
+- **ORDER** changes crossfade over 15 ms between separate VCW/VCF pairs, so switching never
+  clicks, even when it switches again mid-fade.
 - **Transport**: TEMPO, RUN, RESET, ADVANCE, SAVE / RECALL (the buffer), TRIG.
 - **Right-click**: sequencer mode (MINOTAUR / Classic), BIT FLIP jack behaviour, unipolar
   CV, sources (Off / Internal / External), CHARACTER (Clean / Analog / Worn), a new analog
-  unit, oversampling, mixer curve, folder model, FM tracking, wide MOD range, filter on to
-  high-pass, equal-power blend, limiter, clear, reseed.
+  unit, oversampling, mixer curve, folder model, FM tracking, MOD range, full CV range,
+  filter on to high-pass, equal-power blend, limiter, clear, reseed.
 - Not yet: a MIDI port (use any MIDI-CV into ROOT / TRIG / CLK), presets.
 
 ## License

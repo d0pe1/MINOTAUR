@@ -26,13 +26,40 @@ enum class Order : uint8_t { Parallel = 0, FoldThenFilter = 1, FilterThenFold = 
 enum class SatModel : uint8_t { Soft = 0, Hard = 1, Asymmetric = 2, Clean = 3 };
 enum class FoldModel : uint8_t { Smooth = 0, Sharp = 1 };
 enum class Character : uint8_t { Clean = 0, Analog = 1, Worn = 2 };
+// MOD VCO knob range. Audio (default) matches the VCO, so FM at equal knobs is 1:1; Lfo is
+// the Labyrinth's span (p. 26: LFO rates to ~1.3 kHz); Wide runs that on to 5 kHz.
+enum class ModRange : uint8_t { Audio = 0, Lfo = 1, Wide = 2 };
+
+// Knob 0..1 -> Hz. VCO (and MOD in Audio): 6.875 Hz .. 1760 Hz (A-2 .. A6), noon = 110 Hz
+// (A2), so the knob's middle is a playable bass/lead register; SEQ, EG and 1V/OCT go beyond.
+// The Labyrinth's ~20 Hz-5 kHz with noon near 316 Hz made the default patch squeal.
+inline float knobLo(ModRange r) { return r == ModRange::Audio ? 6.875f : 0.05f; }
+inline float knobHi(ModRange r) { return r == ModRange::Audio ? 1760.f : (r == ModRange::Lfo ? 1300.f : 5000.f); }
+inline float vcoKnobHz(float k) {
+	k = k < 0.f ? 0.f : (k > 1.f ? 1.f : k);
+	return 6.875f * std::exp2(8.f * k);
+}
+inline float modKnobHz(float k, ModRange r) {
+	k = k < 0.f ? 0.f : (k > 1.f ? 1.f : k);
+	return knobLo(r) * std::pow(knobHi(r) / knobLo(r), k);
+}
+inline float modKnobFromHz(float hz, ModRange r) {
+	float k = std::log(std::fmax(hz, 1e-6f) / knobLo(r)) / std::log(knobHi(r) / knobLo(r));
+	return k < 0.f ? 0.f : (k > 1.f ? 1.f : k);
+}
+// CV RANGE knob 0..1 -> fraction of the stored ±5 V. The default tops out at ±2 V (±2
+// octaves at 1 V/oct); `full` gives the Labyrinth's whole ±5 V.
+inline float cvRangeScale(float k, bool full) {
+	k = k < 0.f ? 0.f : (k > 1.f ? 1.f : k);
+	return full ? k : 0.4f * k;
+}
 
 // Panel state. Knobs 0..1 unless noted; "amt" knobs marked bipolar are -1..1.
 struct VoiceParams {
 	SourceKind source[2] = {SourceKind::Internal, SourceKind::Internal};
-	float vcoFreq = 0.5f;               // 20 Hz .. 5 kHz, exponential
-	float modFreq = 0.5f;               // 0.05 Hz .. 1.3 kHz (wide: .. 5 kHz)
-	bool modWide = false;               // [EXT] MOD VCO up to 5 kHz
+	float vcoFreq = 0.5f;               // vcoKnobHz(): 6.875 Hz .. 1760 Hz, noon 110 Hz
+	float modFreq = 0.5f;               // modKnobHz(modRange)
+	ModRange modRange = ModRange::Audio; // [EXT]
 	float vcoEg1Amt = 0.f, modEg1Amt = 0.f; // bipolar, ±5 octaves at the ends
 	float vcoSeqAmt = 0.f, modSeqAmt = 0.f; // 1 = "QTZ": follows the sequence at 1 V/oct
 	float fmAmt = 0.f;                  // MOD -> VCO thru-zero FM
@@ -46,7 +73,7 @@ struct VoiceParams {
 	float filterMode = 0.f;             // LP .. BP (extended: LP .. BP .. HP)
 	bool filterHp = false;              // [EXT] extend FILTER MODE through to high-pass
 	Order order = Order::Parallel;
-	float orderRampMs = 5.f;            // topology crossfade on an ORDER change
+	float orderRampMs = 15.f;           // path crossfade on an ORDER change (15 ms: no step at 63 Hz, DSP-012)
 	float blend = 0.5f;                 // VCW path .. VCF path
 	bool blendEqualPower = false;       // [EXT]
 	float volume = 0.8f;
@@ -206,9 +233,8 @@ public:
 		const float e1 = eg1.process(t1, riseA, sampleRate), e2 = eg2.process(t2, riseA, sampleRate);
 
 		// Pitch in volts above C4.
-		const float vcoBase = std::log2(20.f / kC4) + clamp01(P.vcoFreq) * std::log2(250.f);
-		const float modTop = P.modWide ? 5000.f : 1300.f;
-		const float modBase = std::log2(0.05f / kC4) + clamp01(P.modFreq) * std::log2(modTop / 0.05f);
+		const float vcoBase = std::log2(vcoKnobHz(P.vcoFreq) / kC4);
+		const float modBase = std::log2(modKnobHz(P.modFreq, P.modRange) / kC4);
 		float v1 = vcoBase + in.vcoPitch + clamp01(P.vcoSeqAmt) * in.seq1Cv + P.vcoEg1Amt * 5.f * e1;
 		float v2 = modBase + in.modPitch + clamp01(P.modSeqAmt) * in.seq2Cv + P.modEg1Amt * 5.f * e1;
 		if (amt > 0.f) {
@@ -268,11 +294,7 @@ public:
 		const float toneLpA = tone < 0.5f ? 1.f - std::exp(-kTwoPi * 150.f * std::pow(128.f, 2.f * tone) * dto) : 1.f;
 		const float toneHpA = tone > 0.5f ? 1.f - std::exp(-kTwoPi * 3000.f * (2.f * tone - 1.f) * dto) : 0.f;
 
-		if (order != P.order) { // start a topology crossfade
-			prevOrder = order;
-			order = P.order;
-			ramp = 0.f;
-		}
+		order = P.order; // the target; the routings' weights glide to it (below)
 		const float rampStep = P.orderRampMs > 0.f ? 1.f / (P.orderRampMs * 0.001f * srO) : 1.f;
 
 		for (Decimator* d : {&dMain, &dVco, &dMod, &dNoise, &dMix, &dVcw, &dVcf, &dRing}) d->factor = os;
@@ -322,24 +344,40 @@ public:
 			}
 
 			// ORDER, with the patched VCW IN / VCF IN replacing what ORDER would feed (p. 59).
-			// During a crossfade both routings feed each processor; a processor computed first
-			// reads the other's previous sample.
-			const float r = ramp;
-			if (ramp < 1.f) ramp = ramp + rampStep > 1.f ? 1.f : ramp + rampStep;
-			float vcwOut, vcfOut;
-			if (order == Order::FilterThenFold) {
-				const float fi = lerp(filtSrc(prevOrder, in, mix, lastVcw), filtSrc(order, in, mix, lastVcw), r);
-				vcfOut = filter(fi, cutHz, P, mode, srO, amt, white);
-				const float wi = lerp(foldSrc_(prevOrder, in, mix, vcfOut), foldSrc_(order, in, mix, vcfOut), r);
-				vcwOut = folder(wi, foldAmt, bias, P.foldModel, srO);
-			} else {
-				const float wi = lerp(foldSrc_(prevOrder, in, mix, lastVcf), foldSrc_(order, in, mix, lastVcf), r);
-				vcwOut = folder(wi, foldAmt, bias, P.foldModel, srO);
-				const float fi = lerp(filtSrc(prevOrder, in, mix, vcwOut), filtSrc(order, in, mix, vcwOut), r);
-				vcfOut = filter(fi, cutHz, P, mode, srO, amt, white);
+			// Each ORDER has its own processor pair (path) and a weight. Normally one path runs.
+			// On a change the target's path starts from the state of the path heard most, runs
+			// its own topology, and the paths' outputs crossfade: no routing ever loops back
+			// on itself mid-fade, and a change that arrives mid-fade continues from the current
+			// mix (the target's weight rises linearly, the others shrink in proportion).
+			const int t = int(order);
+			if (orderW[t] <= 0.f) {
+				int dom = 0;
+				for (int i = 1; i < 3; i++)
+					if (orderW[i] > orderW[dom]) dom = i;
+				path[t] = path[dom];
 			}
-			lastVcw = vcwOut;
-			lastVcf = vcfOut;
+			if (orderW[t] < 1.f) {
+				const float nw = orderW[t] + rampStep >= 1.f ? 1.f : orderW[t] + rampStep;
+				const float rest = 1.f - orderW[t];
+				const float k = rest > 1e-9f ? (1.f - nw) / rest : 0.f;
+				for (int i = 0; i < 3; i++) orderW[i] = i == t ? nw : orderW[i] * k;
+			}
+			float vcwOut = 0.f, vcfOut = 0.f;
+			for (int i = 0; i < 3; i++) {
+				if (orderW[i] <= 0.f) continue;
+				Path& pa = path[i];
+				const Order oi = Order(i);
+				float w, f;
+				if (oi == Order::FilterThenFold) {
+					f = filter(pa, filtSrc(oi, in, mix, 0.f), cutHz, P, mode, srO, amt, white);
+					w = folder(pa, foldSrc_(oi, in, mix, f), foldAmt, bias, P.foldModel, srO);
+				} else {
+					w = folder(pa, foldSrc_(oi, in, mix, 0.f), foldAmt, bias, P.foldModel, srO);
+					f = filter(pa, filtSrc(oi, in, mix, w), cutHz, P, mode, srO, amt, white);
+				}
+				vcwOut += orderW[i] * w;
+				vcfOut += orderW[i] * f;
+			}
 
 			// Two VCAs after the processors (both on EG2 unless patched), then BLEND, VOLUME.
 			float out = clamp01(P.volume) * (wW * (gW + bleed) * vcwOut + wF * (gF + bleed) * vcfOut) + thump;
@@ -352,7 +390,6 @@ public:
 			yVcf[k] = 5.f * vcfOut;
 			yRing[k] = 5.f * ring;
 		}
-		if (ramp >= 1.f) prevOrder = order;
 		// Soft limit after decimation: the decimator's ripple can't push it past ±6 V.
 		o.main = finite(dMain.process(yMain));
 		if (P.limiter) o.main = 6.f * std::tanh(o.main / 6.f);
@@ -377,10 +414,14 @@ private:
 	DecayEg eg1, eg2;
 	WhiteNoise noise;
 	float toneLp = 0.f, toneHp = 0.f;
-	StateVariable svf;
-	DcBlock mixDc, foldDc;
-	Order order = Order::Parallel, prevOrder = Order::Parallel;
-	float ramp = 1.f, lastVcw = 0.f, lastVcf = 0.f;
+	struct Path { // one VCW + VCF pair, wired as one ORDER
+		StateVariable svf;
+		DcBlock foldDc;
+	};
+	Path path[3];
+	DcBlock mixDc;
+	Order order = Order::Parallel;
+	float orderW[3] = {1.f, 0.f, 0.f}; // weight of each path, indexed by Order; sums to 1
 	bool syncHigh = false;
 	Decimator dMain, dVco, dMod, dNoise, dMix, dVcw, dVcf, dRing;
 
@@ -409,14 +450,15 @@ private:
 	}
 	// FOLD 0 is a clean bypass; the folded signal fades in over the first quarter of the knob
 	// while the gain into the curve rises to 10x.
-	float folder(float x, float amount, float bias, FoldModel m, float srO) {
+	static float folder(Path& pa, float x, float amount, float bias, FoldModel m, float srO) {
 		if (amount <= 0.f) return x;
 		const float g = 1.f + 9.f * amount;
 		const float w = foldCurve(g * (x + bias), m) - foldCurve(g * bias, m);
 		const float y = x + (amount * 4.f > 1.f ? 1.f : amount * 4.f) * (w - x);
-		return bias != 0.f ? foldDc.process(y, 5.f, srO) : y;
+		return bias != 0.f ? pa.foldDc.process(y, 5.f, srO) : y;
 	}
-	float filter(float x, float cutHz, const VoiceParams& P, float mode, float srO, float amt, float white) {
+	static float filter(Path& pa, float x, float cutHz, const VoiceParams& P, float mode, float srO, float amt, float white) {
+		StateVariable& svf = pa.svf;
 		svf.process(x + (amt > 0.f ? 1e-5f * white : 0.f), cutHz, P.resonance, srO, amt > 0.f);
 		if (mode <= 1.f) return svf.lp + (svf.bp - svf.lp) * mode;
 		return svf.bp + (svf.hp - svf.bp) * (mode - 1.f);

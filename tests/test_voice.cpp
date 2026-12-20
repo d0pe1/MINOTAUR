@@ -198,7 +198,7 @@ static void testSources() {
 		P.oversample = 1;
 		P.vcoFreq = 0.5f;
 		P.modFreq = 0.f;
-		const float modBase = std::log2(0.05f / kC4);
+		const float modBase = std::log2(modKnobHz(0.f, P.modRange) / kC4);
 		const float modV = std::log2(100.f / kC4) - modBase; // MOD exactly 100 Hz: 480-sample period
 		auto fill = [&](int, VoiceIn& in) { in.modPitch = modV; };
 		auto run = [&](float fm) {
@@ -260,10 +260,19 @@ static void testStability() {
 	}
 }
 
+static void testClicksAt(float hz, int gap = 600, int span = 1200);
 static void testClicks() {
 	std::printf("\n-- DSP-012 ORDER switching --\n");
+	// Low, middle and high register: a slow waveform makes any crossfade step stand out most.
+	for (float hz : {63.f, 110.f, 182.f}) testClicksAt(hz);
+	// Changes far faster than the crossfade: each one lands mid-fade and must continue from
+	// the current mix (a restart from the half-finished target jumped by 2.6 V).
+	testClicksAt(110.f, 50, 250);
+}
+
+static void testClicksAt(float hz, int gap, int span) {
 	VoiceParams P;
-	P.vcoFreq = 0.4f;
+	P.vcoFreq = std::log2(hz / vcoKnobHz(0.f)) / 8.f;
 	P.fold = 0.4f;
 	P.cutoff = 0.45f;
 	P.resonance = 0.5f;
@@ -282,21 +291,31 @@ static void testClicks() {
 	Pcg32 rng;
 	rng.seedStream(12, "clicks");
 	double worst = 0, prev = 0;
-	int next = 4000, switches = 0;
+	int next = 4000, switches = 0, lastSwitch = 0, worstAfter = -1;
+	Order from = P.order, worstFrom = P.order, worstTo = P.order;
 	for (int i = 0; i < 1000 * 1200 + 4000; i++) {
 		if (i == next) {
+			from = P.order;
 			P.order = Order(rng.next() % 3);
-			next += 600 + int(rng.next() % 1200);
+			next += gap + int(rng.next() % unsigned(span));
 			switches++;
+			lastSwitch = i;
 		}
 		VoiceIn in;
 		held(i, in);
 		double y = v.process(P, in).main;
-		if (i > 4000) worst = std::fmax(worst, std::fabs(y - prev));
+		if (i > 4000 && std::fabs(y - prev) > worst) {
+			worst = std::fabs(y - prev);
+			worstAfter = i - lastSwitch;
+			worstFrom = from;
+			worstTo = P.order;
+		}
 		prev = y;
 	}
-	check(switches >= 1000 && worst <= 1.25 * baseline,
-	      "DSP-012 1000 ORDER changes at random samples: no step bigger than the steady signal's own", worst, baseline);
+	std::printf("     worst step %.3f V, %d samples after a switch from order %d to %d\n", worst, worstAfter, int(worstFrom), int(worstTo));
+	char what[120];
+	std::snprintf(what, sizeof what, "DSP-012 %d ORDER changes %d-%d samples apart, VCO %.0f Hz: no step bigger than the steady signal's own", switches, gap, gap + span, hz);
+	check(switches >= 1000 && worst <= 1.25 * baseline, what, worst, baseline);
 }
 
 static void testCharacter() {
@@ -392,7 +411,29 @@ static void testCpu() {
 	}
 }
 
+// The knob maps: noon is a playable register, MOD in Audio range matches the VCO, the
+// display inverse round-trips, CV RANGE tops out at ±2 V unless full.
+static void testKnobMaps() {
+	std::printf("\n-- knob ranges --\n");
+	check(std::fabs(vcoKnobHz(0.5f) - 110.f) < 0.01f && std::fabs(vcoKnobHz(0.f) - 6.875f) < 1e-4f &&
+	          std::fabs(vcoKnobHz(1.f) - 1760.f) < 0.1f,
+	      "VCO knob: 6.875 Hz .. 1760 Hz, noon = 110 Hz (A2)", vcoKnobHz(0.5f), 110.0);
+	bool same = true;
+	for (float k = 0.f; k <= 1.f; k += 0.125f) same &= std::fabs(modKnobHz(k, ModRange::Audio) / vcoKnobHz(k) - 1.f) < 1e-4f;
+	check(same, "MOD in Audio range follows the VCO knob exactly (FM at equal knobs = 1:1)");
+	check(std::fabs(modKnobHz(0.f, ModRange::Lfo) - 0.05f) < 1e-6f && std::fabs(modKnobHz(1.f, ModRange::Lfo) - 1300.f) < 0.5f &&
+	          std::fabs(modKnobHz(1.f, ModRange::Wide) - 5000.f) < 1.f,
+	      "MOD LFO range 0.05 Hz .. 1.3 kHz (Labyrinth), Wide to 5 kHz");
+	bool rt = true;
+	for (int r = 0; r < 3; r++)
+		for (float k = 0.f; k <= 1.f; k += 0.1f) rt &= std::fabs(modKnobFromHz(modKnobHz(k, ModRange(r)), ModRange(r)) - k) < 1e-4f;
+	check(rt, "MOD Hz display round-trips in every range");
+	check(cvRangeScale(1.f, false) == 0.4f && cvRangeScale(1.f, true) == 1.f && cvRangeScale(0.5f, false) == 0.2f,
+	      "CV RANGE: full knob = ±2 V by default, ±5 V with full range");
+}
+
 int main() {
+	testKnobMaps();
 	testGraph();
 	testNormals();
 	testSources();

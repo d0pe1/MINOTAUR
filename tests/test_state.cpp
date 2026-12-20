@@ -31,7 +31,7 @@ static std::string dump(json_t* j) {
 static bool sameMenu(const MenuSettings& a, const MenuSettings& b) {
 	return a.source[0] == b.source[0] && a.source[1] == b.source[1] && a.character == b.character && a.unitSeed == b.unitSeed &&
 	       a.oversample == b.oversample && a.sat == b.sat && a.foldModel == b.foldModel && a.fmTracks == b.fmTracks &&
-	       a.modWide == b.modWide && a.filterHp == b.filterHp && a.blendEqualPower == b.blendEqualPower && a.limiter == b.limiter &&
+	       a.modRange == b.modRange && a.fullCvRange == b.fullCvRange && a.filterHp == b.filterHp && a.blendEqualPower == b.blendEqualPower && a.limiter == b.limiter &&
 	       a.unipolar == b.unipolar && a.resetRecallsBuffer == b.resetRecallsBuffer;
 }
 
@@ -73,8 +73,9 @@ int main() {
 	m.sat = SatModel::Asymmetric;
 	m.foldModel = FoldModel::Sharp;
 	m.fmTracks = false;
-	m.modWide = m.filterHp = m.blendEqualPower = m.unipolar = m.resetRecallsBuffer = true;
+	m.fullCvRange = m.filterHp = m.blendEqualPower = m.unipolar = m.resetRecallsBuffer = true;
 	m.limiter = false;
+	m.modRange = ModRange::Wide;
 
 	// SER-001: save -> load -> save is identical, and the loaded state has the same future.
 	json_t* j1 = patchToJson(q.s, m, nullptr);
@@ -165,6 +166,20 @@ int main() {
 		patchFromJson(j, t.s, tm, &w);
 		check(!w.empty() && t.s.scale == kScaleMajor, "SER-003 another module's data is refused");
 		json_decref(j);
+	}
+	{ // Patches from before "modRange": their MOD knob was the LFO span, "modWide" extended it.
+		MenuSettings a, b, c;
+		json_t* o1 = json_loads("{\"modWide\":true}", 0, nullptr);
+		json_t* o2 = json_loads("{\"modWide\":false}", 0, nullptr);
+		json_t* o3 = json_loads("{}", 0, nullptr);
+		menuFromJson(o1, a);
+		menuFromJson(o2, b);
+		menuFromJson(o3, c);
+		check(a.modRange == ModRange::Wide && b.modRange == ModRange::Lfo && c.modRange == ModRange::Audio && !c.fullCvRange,
+		      "SER-003 old modWide patches keep their MOD range; new modules default to Audio, CV RANGE ±2 V");
+		json_decref(o1);
+		json_decref(o2);
+		json_decref(o3);
 	}
 	json_decref(j1);
 	std::printf("\n%d checks, %d failed\n", checks, failures);
