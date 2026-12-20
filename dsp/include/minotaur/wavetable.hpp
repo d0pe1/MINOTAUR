@@ -186,7 +186,12 @@ inline std::shared_ptr<const WavetableBank> builtinWavetables() {
 	return bank;
 }
 
-inline const WavetableBank& wavetables() { return *builtinWavetables(); }
+// A plain reference: the bank lives as long as the program (the static shared_ptr above), and
+// the voice calls this per sample, so no shared_ptr copy (atomic refcount traffic) per call.
+inline const WavetableBank& wavetables() {
+	static const WavetableBank& bank = *builtinWavetables();
+	return bank;
+}
 
 // User tables, loaded once per path and shared while anything holds them.
 inline std::shared_ptr<const WavetableBank> loadWavetable(const std::string& path, std::string* error = nullptr) {

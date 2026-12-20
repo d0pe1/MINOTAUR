@@ -624,7 +624,13 @@ private:
 		const bool same = std::fabs(hz - st.lastHz) < 1e-3f * hz && p.material == st.lastP.material && p.modes == st.lastP.modes &&
 		                  p.decay == st.lastP.decay && p.damping == st.lastP.damping && p.brightness == st.lastP.brightness &&
 		                  p.stretch == st.lastP.stretch;
-		if (same && st.countdown-- > 0) return;
+		// Unchanged: nothing to do. Changed: recompute, at most every 16 samples (a glide or an
+		// envelope on the pitch changes it every sample).
+		if (same) return;
+		if (st.countdown > 0) {
+			st.countdown--;
+			return;
+		}
 		st.countdown = 16;
 		st.lastHz = hz;
 		st.lastP = p;

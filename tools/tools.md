@@ -10,3 +10,4 @@
 | render_preset.cpp | reusable | Renders one `.vcvm` headless exactly as the module plays it (shared knob mapping `src/param_map.hpp`, locks included) → level, trigger counts, optional float WAV | 2026-12-20 |
 | preset_render.hpp | reusable | The loader/renderer behind render_preset and `tests/test_presets.cpp` | 2026-12-20 |
 | midi_clock.cpp | reusable | Windows: makes its own virtual MIDI port "MINOTAUR test" (teVirtualMIDI; loopMIDI's ports untouched) and plays Start, 24 ppqn clock at a tempo, a note-on, Stop: end-to-end test of the MIDI input in Rack | 2026-12-20 |
+| profile_dsp.cpp | reusable | Times the DSP exactly as the module runs it (preset_render.hpp), per 128-sample block, best of 5 runs per block so OS noise drops out: mean / p99 / worst as % of the block budget, for every preset, every engine at 1x/2x/4x, and stopped tails (denormal check). 2026-12-20: worst block 22 % (FM in both slots at 4x), no spikes | 2026-12-20 |

@@ -8,7 +8,9 @@
 #pragma once
 #include "param_map.hpp"
 
+#include <chrono>
 #include <cmath>
+#include <functional>
 #include <minotaur/instrument.hpp>
 #include <string>
 #include <vector>
@@ -21,6 +23,13 @@ struct PresetRender {
 	int nonFinite = 0;
 	double rms = 0.0, peak = 0.0;
 	std::string error;
+	// Profiling (tools/profile_dsp.cpp): when blockSize > 0, the wall time of every block of
+	// that many samples, in nanoseconds.
+	int blockSize = 0;
+	std::vector<double> blockNs;
+	// Optional edits applied after loading, before rendering (engine, oversampling, ...).
+	std::function<void(MenuSettings&, float* knobs)> tweak;
+	double stopAfterSeconds = -1.0; // > 0: stop the sequencer then, so the tails decay (denormal check)
 };
 
 // `vcvm` is the module JSON (Rack's "Save preset" file). The knobs not in the file keep the
@@ -52,6 +61,7 @@ inline bool renderPreset(json_t* vcvm, double seconds, double sampleRate, Preset
 			return false;
 		}
 	}
+	if (r.tweak) r.tweak(menu, k);
 	Sequencer& q = inst.engine.seq;
 	q.setChain(k[pid::CHAIN] > 0.5f);
 	for (int h = 0; h < 2; h++) {
@@ -70,7 +80,14 @@ inline bool renderPreset(json_t* vcvm, double seconds, double sampleRate, Preset
 	double sum = 0.0;
 	LockTable locks;
 	float kl[pid::COUNT];
+	auto blockStart = std::chrono::steady_clock::now();
 	for (long i = 0; i < n; i++) {
+		if (r.blockSize > 0 && i % r.blockSize == 0) {
+			const auto now = std::chrono::steady_clock::now();
+			if (i > 0) r.blockNs.push_back(double(std::chrono::duration_cast<std::chrono::nanoseconds>(now - blockStart).count()));
+			blockStart = now;
+		}
+		if (r.stopAfterSeconds > 0.0 && i == long(r.stopAfterSeconds * sampleRate)) q.setRunning(false);
 		InstrumentIn in;
 		InstrumentOut out;
 		inst.processSeq(in, out);
