@@ -1,5 +1,9 @@
 # MINOTAUR
 
+> **Moved.** This module is now part of the **d0pe.labs** plugin: https://github.com/d0pe1/d0pelabs
+> (VCV Library: one plugin per brand). New releases and issues go there; this repository is kept
+> for its history. Old patches can be converted with `tools/migrate_patch.sh` in that repository.
+
 A dual-register generative instrument for VCV Rack (d0pe.labs). It starts from the
 functional architecture of the Moog Labyrinth and goes where an analog box can't: two
 sequencers whose steps each hold a gate bit **and** a stored voltage, with separate play
